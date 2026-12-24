@@ -1,0 +1,47 @@
+{
+  "id": "/",
+  "name": "DroidDrop",
+  "short_name": "DroidDrop",
+  "description": "Direct encrypted peer-to-peer file sharing that works right in your browser and launches offline.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#06080A",
+  "background_color": "#06080A",
+  "categories": ["utilities", "productivity"],
+  "shortcuts": [
+    {
+      "name": "Scan QR Code",
+      "short_name": "Scan QR",
+      "url": "/?tab=pair&mode=scan",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Transfer Queue",
+      "short_name": "Queue",
+      "url": "/?tab=transfers",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

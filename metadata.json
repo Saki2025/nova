@@ -1,0 +1,6 @@
+{
+  "name": "DroidDrop",
+  "description": "Peer-to-peer encrypted file sharing built for Android browsers with zero cloud storage and no app install required.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
