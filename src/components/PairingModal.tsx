@@ -166,6 +166,9 @@ export function PairingPanel({
     };
   }, [scanTarget, manualOfferCode, onTokenScanned, onAcceptOffer, onAcceptAnswer]);
 
+  const isPrivatePreview =
+    typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+
   const shareUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}/?join=${encodeURIComponent(pairToken)}`
@@ -585,6 +588,11 @@ export function PairingPanel({
           <p className="text-xs text-zinc-400 mt-4 max-w-sm">
             Same Wi-Fi devices appear automatically on Radar. Scan this QR or share the link to connect across different networks.
           </p>
+          {isPrivatePreview && (
+            <p className="text-[11px] text-amber-300 bg-amber-400/[0.10] border border-amber-400/25 rounded-xl px-3 py-2 mt-3 max-w-sm leading-snug">
+              You are on a private preview link. Publish DroidDrop first to scan this QR from another phone — or use <strong>Offline QR Handshake</strong> below right now.
+            </p>
+          )}
 
           <div className="flex flex-wrap items-center justify-center gap-2.5 mt-5">
             <button
@@ -752,7 +760,7 @@ export function PairingPanel({
           <div className="px-4 sm:px-5 pb-5 pt-3 border-t border-[#DAE8E2]/[0.08] space-y-4">
             {sdpNotice && (
               <p className="text-xs text-[#5DF2A4] bg-[#5DF2A4]/[0.09] border border-[#5DF2A4]/25 rounded-xl px-3 py-2">
-                {sdpNotice}
+                {isGeneratingSignal ? 'Generating Answer QR…' : sdpNotice}
               </p>
             )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

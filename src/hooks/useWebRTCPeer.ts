@@ -261,6 +261,7 @@ export function useWebRTCPeer({
   onToast,
 }: UseWebRTCPeerOptions) {
   const [wsStatus, setWsStatus] = useState<'connecting' | 'online' | 'offline'>('connecting');
+  const [signalError, setSignalError] = useState<string | null>(null);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
   const [connectedPeerIds, setConnectedPeerIds] = useState<string[]>([]);
   const [connectedPeerName, setConnectedPeerName] = useState<string | null>(null);
@@ -1032,6 +1033,7 @@ export function useWebRTCPeer({
         const id = identityRef.current;
         const res = await fetch('/api/sync', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             peerId: selfIdRef.current || undefined,
@@ -1044,7 +1046,19 @@ export function useWebRTCPeer({
             ...(locationRef.current ? { location: locationRef.current } : {}),
           }),
         });
-        if (!res.ok) throw new Error('HTTP sync failed');
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            throw new Error('Sign in required on this private preview URL. Publish the app or use Offline QR.');
+          }
+          if (res.status === 404) {
+            throw new Error('Radar server unavailable on this URL (404). Open the live URL or use Offline QR.');
+          }
+          throw new Error(`Radar server returned HTTP ${res.status}.`);
+        }
+        if (!contentType.includes('application/json')) {
+          throw new Error('Sign in required on this private preview URL. Publish the app or use Offline QR.');
+        }
         const data = (await res.json()) as {
           selfId?: string;
           peers?: RawServerPeer[];
@@ -1052,6 +1066,7 @@ export function useWebRTCPeer({
         };
         if (disposed) return;
         if (typeof data.selfId === 'string') selfIdRef.current = data.selfId;
+        setSignalError(null);
         setWsStatus('online');
         if (Array.isArray(data.peers)) applyPresence(data.peers);
         if (Array.isArray(data.messages)) {
@@ -1059,9 +1074,10 @@ export function useWebRTCPeer({
             await handleSignalMessage(queued);
           }
         }
-      } catch {
+      } catch (err) {
         const wsState: number | undefined = wsRef.current?.readyState;
         if (!disposed && wsState !== WebSocket.OPEN) {
+          setSignalError(err instanceof Error ? err.message : 'Could not reach nearby radar.');
           setWsStatus('offline');
         }
       } finally {
@@ -1088,7 +1104,7 @@ export function useWebRTCPeer({
         if (!disposed && wsRef.current?.readyState !== WebSocket.OPEN) {
           startHttpPolling();
         }
-      }, 2200);
+      }, 1200);
 
       let ws: WebSocket;
       try {
@@ -1104,6 +1120,7 @@ export function useWebRTCPeer({
         if (wsFallbackTimer) window.clearTimeout(wsFallbackTimer);
         stopHttpPolling();
         attempt = 0;
+        setSignalError(null);
         setWsStatus('online');
         const id = identityRef.current;
         ws.send(
@@ -1656,6 +1673,7 @@ export function useWebRTCPeer({
 
   return {
     wsStatus,
+    signalError,
     peers,
     connectedPeerIds,
     connectedPeerName,

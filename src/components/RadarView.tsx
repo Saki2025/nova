@@ -33,6 +33,7 @@ interface RadarViewProps {
   selectedPeerIds: string[];
   visibility: VisibilityMode;
   wsStatus: 'connecting' | 'online' | 'offline';
+  signalError?: string | null;
   rtcState: 'idle' | 'connecting' | 'connected' | 'failed';
   locationState: LocationPermissionState;
   isOnline: boolean;
@@ -62,6 +63,7 @@ export function RadarView({
   selectedPeerIds,
   visibility,
   wsStatus,
+  signalError,
   rtcState,
   locationState,
   isOnline,
@@ -487,20 +489,20 @@ export function RadarView({
                     {!isOnline
                       ? 'No internet? Pair directly over local Wi-Fi using Offline QR Handshake.'
                       : wsStatus === 'offline'
-                        ? 'Could not reach nearby radar. Tap refresh to reconnect.'
+                        ? signalError || 'Could not reach nearby radar. Tap refresh or use Offline QR.'
                         : locationState === 'denied'
                           ? 'Location is blocked. Allow it in browser settings — or use QR to pair.'
                           : locationState !== 'granted'
                             ? 'Allow Location so phones nearby show up even across Wi-Fi & 5G.'
                             : 'GPS radar is live. Open DroidDrop on another nearby phone — or use QR.'}
                   </p>
-                  {!isOnline ? (
+                  {!isOnline || wsStatus === 'offline' ? (
                     <button
                       type="button"
                       onClick={onOpenOfflinePair}
                       className="haptic-btn min-h-[36px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#1A1202] text-[11px] font-bold whitespace-nowrap cursor-pointer shrink-0"
                     >
-                      Pair Offline
+                      Offline QR
                     </button>
                   ) : locationState !== 'granted' && locationState !== 'unavailable' ? (
                     <button

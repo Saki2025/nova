@@ -835,6 +835,7 @@ export default function App() {
               selectedPeerIds={selectedPeerIds}
               visibility={visibility}
               wsStatus={webrtc.wsStatus}
+              signalError={webrtc.signalError}
               rtcState={webrtc.rtcState}
               locationState={webrtc.locationState}
               isOnline={isOnline}
