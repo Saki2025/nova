@@ -5,6 +5,7 @@ import type {
   IncomingFileOffer,
   IncomingOfferFile,
   IncomingTextOffer,
+  LocationPermissionState,
   PeerDevice,
   TextBeamMessage,
   TransferItem,
@@ -43,6 +44,8 @@ interface RawServerPeer {
   osVersion: string;
   networkType: string;
   scope: 'nearby' | 'link';
+  matchedBy?: 'wifi' | 'location' | 'link';
+  distanceMeters?: number;
 }
 
 interface DataControlMessage {
@@ -187,10 +190,26 @@ function base64UrlToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+function compactSdp(sdp?: string): string {
+  if (!sdp) return '';
+  return sdp
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false;
+      // Drop redundant TCP ICE candidates and optional non-essential lines to shrink QR density
+      if (line.startsWith('a=candidate:') && /\btcp\b/i.test(line)) return false;
+      if (line.startsWith('a=extmap-allow-mixed')) return false;
+      if (line.startsWith('a=msid-semantic:')) return false;
+      return true;
+    })
+    .join('\r\n') + '\r\n';
+}
+
 function encodeSDP(sdp: RTCSessionDescriptionInit, peerName: string, peerId: string): string {
   const payload = JSON.stringify({
     t: sdp.type,
-    s: sdp.sdp,
+    s: compactSdp(sdp.sdp),
     n: peerName,
     i: peerId,
   });
@@ -251,8 +270,14 @@ export function useWebRTCPeer({
   const [manualOfferCode, setManualOfferCode] = useState<string>('');
   const [manualAnswerCode, setManualAnswerCode] = useState<string>('');
   const [isGeneratingSignal, setIsGeneratingSignal] = useState(false);
+  const [locationState, setLocationState] = useState<LocationPermissionState>(() =>
+    typeof navigator !== 'undefined' && 'geolocation' in navigator ? 'idle' : 'unavailable'
+  );
 
   const wsRef = useRef<WebSocket | null>(null);
+  const reconnectNowRef = useRef<(() => void) | null>(null);
+  const locationRef = useRef<{ lat: number; lng: number; accuracy: number } | null>(null);
+  const geoWatchIdRef = useRef<number | null>(null);
   const sessionsRef = useRef<Map<string, PeerSession>>(new Map());
   const selfIdRef = useRef<string>('');
   const manualPeerIdRef = useRef<string | null>(null);
@@ -306,10 +331,148 @@ export function useWebRTCPeer({
           networkType: localNetwork,
           visibility,
           pairToken,
+          ...(locationRef.current ? { location: locationRef.current } : {}),
         })
       );
+    } else if (!ws || ws.readyState === WebSocket.CLOSED) {
+      reconnectNowRef.current?.();
     }
   }, [localName, localModel, localOs, localNetwork, visibility, pairToken]);
+
+  const sendLocationToServer = useCallback((coords: { lat: number; lng: number; accuracy: number }) => {
+    locationRef.current = coords;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'location', ...coords }));
+    } else {
+      reconnectNowRef.current?.();
+    }
+  }, []);
+
+  const stopGeoWatch = useCallback(() => {
+    if (geoWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(geoWatchIdRef.current);
+      geoWatchIdRef.current = null;
+    }
+  }, []);
+
+  const startGeoWatch = useCallback(
+    (showPromptFeedback: boolean) => {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        setLocationState('unavailable');
+        if (showPromptFeedback) {
+          callbacksRef.current.onToast(
+            'Location unavailable',
+            'Your browser does not support GPS discovery. Use same Wi-Fi or QR code.',
+            'amber'
+          );
+        }
+        return;
+      }
+
+      if (showPromptFeedback) setLocationState('requesting');
+      stopGeoWatch();
+
+      const onSuccess = (pos: GeolocationPosition) => {
+        setLocationState('granted');
+        sendLocationToServer({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+        });
+      };
+
+      const onError = (err: GeolocationPositionError) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          setLocationState('denied');
+          stopGeoWatch();
+          if (showPromptFeedback) {
+            callbacksRef.current.onToast(
+              'Location blocked',
+              'Allow location access in browser settings to find nearby phones across networks.',
+              'amber'
+            );
+          }
+          return;
+        }
+        // Fallback to faster network/coarse location if high-accuracy GPS times out indoors
+        navigator.geolocation.getCurrentPosition(
+          onSuccess,
+          () => {
+            if (showPromptFeedback && !locationRef.current) {
+              setLocationState('idle');
+              callbacksRef.current.onToast(
+                'Location timed out',
+                'Try again or scan a QR code to connect directly.',
+                'amber'
+              );
+            }
+          },
+          { enableHighAccuracy: false, timeout: 10_000, maximumAge: 60_000 }
+        );
+      };
+
+      navigator.geolocation.getCurrentPosition(onSuccess, onError, {
+        enableHighAccuracy: true,
+        timeout: 12_000,
+        maximumAge: 20_000,
+      });
+
+      geoWatchIdRef.current = navigator.geolocation.watchPosition(
+        onSuccess,
+        (watchErr) => {
+          if (watchErr.code === watchErr.PERMISSION_DENIED) {
+            setLocationState('denied');
+            stopGeoWatch();
+          }
+        },
+        { enableHighAccuracy: false, timeout: 20_000, maximumAge: 30_000 }
+      );
+    },
+    [sendLocationToServer, stopGeoWatch]
+  );
+
+  // Automatically resume GPS discovery if user already granted permission in a previous visit
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setLocationState('unavailable');
+      return;
+    }
+    let active = true;
+    let statusObj: PermissionStatus | null = null;
+    if (navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'geolocation' })
+        .then((status) => {
+          if (!active) return;
+          statusObj = status;
+          if (status.state === 'granted') {
+            startGeoWatch(false);
+          } else if (status.state === 'denied') {
+            setLocationState('denied');
+          }
+          status.onchange = () => {
+            if (!active) return;
+            if (status.state === 'granted') {
+              startGeoWatch(false);
+            } else if (status.state === 'denied') {
+              setLocationState('denied');
+              stopGeoWatch();
+            }
+          };
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      active = false;
+      if (statusObj) statusObj.onchange = null;
+      stopGeoWatch();
+    };
+  }, [startGeoWatch, stopGeoWatch]);
+
+  const requestLocationPermission = useCallback(() => {
+    startGeoWatch(true);
+  }, [startGeoWatch]);
 
   useEffect(() => {
     callbacksRef.current = { onTransferUpsert, onTransferPatch, onFileReceivedBlob, onTextReceived, onToast };
@@ -749,6 +912,7 @@ export function useWebRTCPeer({
             networkType: id.localNetwork,
             visibility: id.visibility,
             pairToken: id.pairToken,
+            ...(locationRef.current ? { location: locationRef.current } : {}),
           })
         );
         heartbeatTimer = window.setInterval(() => {
@@ -791,6 +955,8 @@ export function useWebRTCPeer({
               osVersion: raw.osVersion,
               networkType: raw.networkType,
               scope: raw.scope,
+              matchedBy: raw.matchedBy,
+              distanceMeters: raw.distanceMeters,
               latencyMs: existingSession?.latencyMs ?? 0,
               orbitAngle: angle,
               orbitRadius: radius,
@@ -866,33 +1032,74 @@ export function useWebRTCPeer({
       };
     };
 
-    const handleOnline = () => {
+    const reconnectOrRegister = () => {
+      if (disposed) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setWsStatus('offline');
+        return;
+      }
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        const id = identityRef.current;
+        ws.send(
+          JSON.stringify({
+            type: 'register',
+            name: id.localName,
+            model: id.localModel,
+            osVersion: id.localOs,
+            networkType: id.localNetwork,
+            visibility: id.visibility,
+            pairToken: id.pairToken,
+            ...(locationRef.current ? { location: locationRef.current } : {}),
+          })
+        );
+        ws.send(JSON.stringify({ type: 'heartbeat' }));
+        return;
+      }
       attempt = 0;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
         connectWs();
       }
+    };
+
+    reconnectNowRef.current = reconnectOrRegister;
+
+    const handleOnline = () => {
+      reconnectOrRegister();
     };
     const handleOffline = () => {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       setWsStatus('offline');
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        reconnectOrRegister();
+      }
+    };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     connectWs();
 
     return () => {
       disposed = true;
+      reconnectNowRef.current = null;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (heartbeatTimer) window.clearInterval(heartbeatTimer);
       wsRef.current?.close();
       wsRef.current = null;
     };
   }, [attachDataChannel, createSession, syncConnectedSnapshot]);
+
+  const refreshDiscovery = useCallback(() => {
+    reconnectNowRef.current?.();
+  }, []);
 
   // Real RTT ping loop across all open peer sessions
   useEffect(() => {
@@ -1305,6 +1512,8 @@ export function useWebRTCPeer({
     manualOfferCode,
     manualAnswerCode,
     isGeneratingSignal,
+    locationState,
+    requestLocationPermission,
     sendFilesToPeers,
     acceptIncomingFiles,
     declineIncomingFiles,
@@ -1316,5 +1525,6 @@ export function useWebRTCPeer({
     pauseTransfer,
     resumeTransfer,
     cancelTransfer,
+    refreshDiscovery,
   };
 }

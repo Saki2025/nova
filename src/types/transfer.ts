@@ -6,6 +6,8 @@ export type PeerConnectionState = 'discovered' | 'connecting' | 'connected';
 
 export type FileCategory = 'image' | 'video' | 'apk' | 'pdf' | 'archive' | 'audio' | 'document' | 'text';
 
+export type LocationPermissionState = 'idle' | 'requesting' | 'granted' | 'denied' | 'unavailable';
+
 export interface PeerDevice {
   id: string;
   name: string;
@@ -13,6 +15,8 @@ export interface PeerDevice {
   osVersion: string;
   networkType: string;
   scope: 'nearby' | 'link';
+  matchedBy?: 'wifi' | 'location' | 'link';
+  distanceMeters?: number;
   latencyMs: number;
   orbitAngle: number;
   orbitRadius: number;

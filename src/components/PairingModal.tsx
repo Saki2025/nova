@@ -15,26 +15,46 @@ import {
 import QRCode from 'qrcode';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-function SignalQRCanvas({ value, label, accent = '#5DF2A4' }: { value: string; label: string; accent?: string }) {
+function SignalQRCanvas({ value, label }: { value: string; label: string }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas || !value) return;
     QRCode.toCanvas(canvas, value, {
-      margin: 2,
-      width: 220,
+      margin: 3,
+      width: 264,
       color: {
-        dark: accent,
-        light: '#06080A',
+        dark: '#000000',
+        light: '#FFFFFF',
       },
       errorCorrectionLevel: 'L',
     }).catch(() => undefined);
-  }, [value, accent]);
+  }, [value]);
   return (
-    <div className="mx-auto w-[232px] h-[232px] rounded-2xl border border-[#DAE8E2]/[0.14] bg-[#06080A] p-1.5 flex items-center justify-center shadow-inner">
-      <canvas ref={ref} className="w-[220px] h-[220px] rounded-xl" aria-label={label} />
+    <div className="mx-auto w-[276px] max-w-full aspect-square rounded-2xl border border-white/20 bg-white p-1.5 flex items-center justify-center shadow-lg">
+      <canvas
+        ref={ref}
+        className="w-full h-full rounded-xl [image-rendering:pixelated]"
+        aria-label={label}
+      />
     </div>
   );
+}
+
+interface BarcodeDetectorLike {
+  detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
+}
+
+function createQrDetector(): BarcodeDetectorLike | null {
+  try {
+    const Ctor = (window as unknown as {
+      BarcodeDetector?: new (opts?: { formats?: string[] }) => BarcodeDetectorLike;
+    }).BarcodeDetector;
+    if (!Ctor) return null;
+    return new Ctor({ formats: ['qr_code'] });
+  } catch {
+    return null;
+  }
 }
 
 interface PairingPanelProps {
@@ -105,11 +125,14 @@ export function PairingPanel({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const qrImageInputRef = useRef<HTMLInputElement | null>(null);
+  const manualSectionRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const scanHandledRef = useRef(false);
 
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [scanHint, setScanHint] = useState<string | null>(null);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [scanAttempt, setScanAttempt] = useState(0);
   const [linkCopied, setLinkCopied] = useState(false);
@@ -117,8 +140,27 @@ export function PairingPanel({
   const [incomingOfferInput, setIncomingOfferInput] = useState('');
   const [incomingAnswerInput, setIncomingAnswerInput] = useState('');
   const [sdpError, setSdpError] = useState<string | null>(null);
+  const [sdpNotice, setSdpNotice] = useState<string | null>(null);
   const [scanTarget, setScanTarget] = useState<'auto' | 'offer' | 'answer'>('auto');
   const [isDragging, setIsDragging] = useState(false);
+
+  // Keep latest callbacks and state in refs so camera stream never restarts unnecessarily
+  const scanStateRef = useRef({
+    scanTarget,
+    manualOfferCode,
+    onTokenScanned,
+    onAcceptOffer,
+    onAcceptAnswer,
+  });
+  useEffect(() => {
+    scanStateRef.current = {
+      scanTarget,
+      manualOfferCode,
+      onTokenScanned,
+      onAcceptOffer,
+      onAcceptAnswer,
+    };
+  }, [scanTarget, manualOfferCode, onTokenScanned, onAcceptOffer, onAcceptAnswer]);
 
   const shareUrl =
     typeof window !== 'undefined'
@@ -139,34 +181,126 @@ export function PairingPanel({
     }
   }, []);
 
-  // Draw QR code when in "show" mode
+  // Draw crisp standard black-on-white QR code when in "show" mode
   useEffect(() => {
     if (mode !== 'show') return;
     const canvas = qrCanvasRef.current;
     if (!canvas) return;
     QRCode.toCanvas(canvas, shareUrl, {
-      margin: 2,
-      width: 212,
+      margin: 3,
+      width: 240,
       color: {
-        dark: '#5DF2A4',
-        light: '#06080A',
+        dark: '#000000',
+        light: '#FFFFFF',
       },
       errorCorrectionLevel: 'M',
     }).catch(() => undefined);
   }, [shareUrl, mode]);
 
-  // Built-in camera QR scanner loop
+  const handleDecodedPayload = useCallback(
+    (rawData: string): boolean => {
+      const cleaned = rawData.trim();
+      const {
+        scanTarget: currentTarget,
+        manualOfferCode: currentOffer,
+        onTokenScanned: tokenCb,
+        onAcceptOffer: acceptOfferCb,
+        onAcceptAnswer: acceptAnswerCb,
+      } = scanStateRef.current;
+
+      if (isOfflineSdpCode(cleaned)) {
+        if (scanHandledRef.current) return true;
+        scanHandledRef.current = true;
+        stopCamera();
+        setShowManualSDP(true);
+        setMode('show');
+        setScanHint(null);
+        setSdpError(null);
+        const treatAsAnswer =
+          currentTarget === 'answer' || (currentTarget === 'auto' && Boolean(currentOffer));
+
+        if (treatAsAnswer) {
+          setIncomingAnswerInput(cleaned);
+          setSdpNotice('Answer QR scanned — connecting directly…');
+          acceptAnswerCb(cleaned).catch((err) => {
+            setSdpNotice(null);
+            setSdpError(err instanceof Error ? err.message : 'Could not apply answer QR.');
+          });
+        } else {
+          setIncomingOfferInput(cleaned);
+          setSdpNotice('Offer QR scanned — show the Answer QR below to the sender.');
+          acceptOfferCb(cleaned).catch((err) => {
+            setSdpNotice(null);
+            setSdpError(err instanceof Error ? err.message : 'Could not read offer QR.');
+          });
+        }
+        setScanTarget('auto');
+        window.setTimeout(() => {
+          manualSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 120);
+        return true;
+      }
+
+      const token = extractJoinToken(cleaned);
+      if (token) {
+        if (scanHandledRef.current) return true;
+        scanHandledRef.current = true;
+        stopCamera();
+        setScanHint(null);
+        setMode('show');
+        setScanTarget('auto');
+        tokenCb(token);
+        return true;
+      }
+
+      return false;
+    },
+    [stopCamera]
+  );
+
+  // Built-in camera QR scanner loop (native BarcodeDetector + jsQR attemptBoth fallback)
   useEffect(() => {
     if (mode !== 'scan') {
       stopCamera();
       setCameraStatus('idle');
       setCameraError(null);
+      setScanHint(null);
       return;
     }
 
     let cancelled = false;
+    let lastHintAt = 0;
+    let lastScanAt = 0;
+    let scanBusy = false;
+    scanHandledRef.current = false;
+    const detector = createQrDetector();
+
     setCameraStatus('starting');
     setCameraError(null);
+    setScanHint(null);
+
+    const acquireStream = async (): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+      } catch (firstErr) {
+        const name = firstErr instanceof Error ? firstErr.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+          throw firstErr;
+        }
+        // Fallback for devices/webcams that reject exact/ideal environment constraints
+        return navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
+    };
 
     const startScanner = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -176,14 +310,7 @@ export function PairingPanel({
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: false,
-        });
+        const stream = await acquireStream();
 
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -195,14 +322,41 @@ export function PairingPanel({
         if (!video) return;
         video.srcObject = stream;
         await video.play();
+        if (cancelled) return;
         setCameraStatus('active');
 
-        const scanFrame = () => {
+        const scanFrame = (ts: number) => {
           if (cancelled || !videoRef.current || !scanCanvasRef.current) return;
           const v = videoRef.current;
-          if (v.readyState >= v.HAVE_ENOUGH_DATA && v.videoWidth > 0) {
+
+          if (!scanBusy && ts - lastScanAt >= 90 && v.readyState >= v.HAVE_ENOUGH_DATA && v.videoWidth > 0) {
+            lastScanAt = ts;
+
+            if (detector) {
+              scanBusy = true;
+              detector
+                .detect(v)
+                .then((codes) => {
+                  if (cancelled) return;
+                  for (const code of codes) {
+                    if (code.rawValue) {
+                      if (handleDecodedPayload(code.rawValue)) return;
+                      if (Date.now() - lastHintAt > 2000) {
+                        lastHintAt = Date.now();
+                        setScanHint('That QR code is not a DroidDrop pairing code.');
+                      }
+                    }
+                  }
+                })
+                .catch(() => undefined)
+                .finally(() => {
+                  scanBusy = false;
+                });
+            }
+
+            // Always run jsQR as well (handles browsers without BarcodeDetector or subtle focus frames)
             const canvas = scanCanvasRef.current;
-            const width = Math.min(640, v.videoWidth);
+            const width = Math.min(960, v.videoWidth);
             const height = Math.round((v.videoHeight / v.videoWidth) * width);
             if (canvas.width !== width || canvas.height !== height) {
               canvas.width = width;
@@ -211,46 +365,32 @@ export function PairingPanel({
             const ctx = canvas.getContext('2d', { willReadFrequently: true });
             if (ctx) {
               ctx.drawImage(v, 0, 0, width, height);
-              const imageData = ctx.getImageData(0, 0, width, height);
-              const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
-                inversionAttempts: 'dontInvert',
+              const fullImage = ctx.getImageData(0, 0, width, height);
+              let decoded = jsQR(fullImage.data, fullImage.width, fullImage.height, {
+                inversionAttempts: 'attemptBoth',
               });
+
+              // Center-crop retry for smaller/distant QR codes held inside the reticle
+              if (!decoded?.data) {
+                const cropSize = Math.round(Math.min(width, height) * 0.68);
+                const sx = Math.round((width - cropSize) / 2);
+                const sy = Math.round((height - cropSize) / 2);
+                const cropImage = ctx.getImageData(sx, sy, cropSize, cropSize);
+                decoded = jsQR(cropImage.data, cropImage.width, cropImage.height, {
+                  inversionAttempts: 'attemptBoth',
+                });
+              }
+
               if (decoded?.data) {
-                if (scanTarget === 'offer' || (scanTarget === 'auto' && isOfflineSdpCode(decoded.data) && !manualOfferCode)) {
-                  const code = decoded.data.trim();
-                  stopCamera();
-                  setShowManualSDP(true);
-                  setIncomingOfferInput(code);
-                  setMode('show');
-                  setScanTarget('auto');
-                  onAcceptOffer(code).catch((err) =>
-                    setSdpError(err instanceof Error ? err.message : 'Could not read offer QR.')
-                  );
-                  return;
-                }
-                if (scanTarget === 'answer' || (scanTarget === 'auto' && isOfflineSdpCode(decoded.data) && Boolean(manualOfferCode))) {
-                  const code = decoded.data.trim();
-                  stopCamera();
-                  setShowManualSDP(true);
-                  setIncomingAnswerInput(code);
-                  setMode('show');
-                  setScanTarget('auto');
-                  onAcceptAnswer(code).catch((err) =>
-                    setSdpError(err instanceof Error ? err.message : 'Could not apply answer QR.')
-                  );
-                  return;
-                }
-                const token = extractJoinToken(decoded.data);
-                if (token) {
-                  stopCamera();
-                  setMode('show');
-                  setScanTarget('auto');
-                  onTokenScanned(token);
-                  return;
+                if (handleDecodedPayload(decoded.data)) return;
+                if (Date.now() - lastHintAt > 2000) {
+                  lastHintAt = Date.now();
+                  setScanHint('That QR code is not a DroidDrop pairing code.');
                 }
               }
             }
           }
+
           rafRef.current = requestAnimationFrame(scanFrame);
         };
 
@@ -279,20 +419,34 @@ export function PairingPanel({
       cancelled = true;
       stopCamera();
     };
-  }, [mode, scanAttempt, scanTarget, manualOfferCode, stopCamera, onTokenScanned, onAcceptOffer, onAcceptAnswer]);
+  }, [mode, scanAttempt, stopCamera, handleDecodedPayload]);
 
   const handleQrImageSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     setPhotoError(null);
+    scanHandledRef.current = false;
 
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
       try {
+        const detector = createQrDetector();
+        if (detector) {
+          try {
+            const codes = await detector.detect(img);
+            for (const code of codes) {
+              if (code.rawValue && handleDecodedPayload(code.rawValue)) {
+                return;
+              }
+            }
+          } catch {
+            // Fall through to jsQR
+          }
+        }
         const canvas = scanCanvasRef.current || document.createElement('canvas');
-        const maxDim = 1024;
+        const maxDim = 1400;
         const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
         canvas.width = Math.max(1, Math.round(img.width * scale));
         canvas.height = Math.max(1, Math.round(img.height * scale));
@@ -306,33 +460,8 @@ export function PairingPanel({
         const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
           inversionAttempts: 'attemptBoth',
         });
-        if (decoded?.data) {
-          if (isOfflineSdpCode(decoded.data)) {
-            const code = decoded.data.trim();
-            stopCamera();
-            setShowManualSDP(true);
-            setMode('show');
-            if (scanTarget === 'answer' || (scanTarget === 'auto' && Boolean(manualOfferCode))) {
-              setIncomingAnswerInput(code);
-              onAcceptAnswer(code).catch((err) =>
-                setSdpError(err instanceof Error ? err.message : 'Could not apply answer QR.')
-              );
-            } else {
-              setIncomingOfferInput(code);
-              onAcceptOffer(code).catch((err) =>
-                setSdpError(err instanceof Error ? err.message : 'Could not read offer QR.')
-              );
-            }
-            setScanTarget('auto');
-            return;
-          }
-          const token = extractJoinToken(decoded.data);
-          if (token) {
-            stopCamera();
-            setMode('show');
-            onTokenScanned(token);
-            return;
-          }
+        if (decoded?.data && handleDecodedPayload(decoded.data)) {
+          return;
         }
         setPhotoError('No valid DroidDrop QR code found in that image.');
       } finally {
@@ -441,10 +570,10 @@ export function PairingPanel({
 
       {mode === 'show' ? (
         <div className="rounded-2xl bg-[#09090B] border border-white/[0.08] p-6 sm:p-8 flex flex-col items-center text-center">
-          <div className="w-[232px] h-[232px] rounded-2xl border border-emerald-500/30 p-2.5 bg-[#09090B] shadow-[0_0_40px_rgba(16,185,129,0.16)] flex items-center justify-center">
+          <div className="w-[260px] h-[260px] rounded-2xl border border-white/25 p-2 bg-white shadow-[0_0_44px_rgba(93,242,164,0.18)] flex items-center justify-center">
             <canvas
               ref={qrCanvasRef}
-              className="w-[212px] h-[212px] rounded-lg"
+              className="w-[240px] h-[240px] rounded-xl [image-rendering:pixelated]"
               aria-label="QR code to connect instantly with DroidDrop"
             />
           </div>
@@ -477,6 +606,7 @@ export function PairingPanel({
           <div className="relative w-full max-w-[380px] aspect-square rounded-2xl overflow-hidden bg-black border border-white/10 flex items-center justify-center">
             <video
               ref={videoRef}
+              autoPlay
               playsInline
               muted
               className={`w-full h-full object-cover ${cameraStatus === 'active' ? 'opacity-100' : 'opacity-0'}`}
@@ -529,21 +659,25 @@ export function PairingPanel({
             ref={qrImageInputRef}
             type="file"
             accept="image/*"
-            capture="environment"
             className="hidden"
             onChange={handleQrImageSelected}
           />
 
           <div className="flex flex-col items-center gap-2 mt-4">
             <p className="text-xs text-zinc-400">
-              Align the DroidDrop QR code inside the frame to link automatically.
+              {scanTarget === 'offer'
+                ? 'Point at the sender’s Offer QR code.'
+                : scanTarget === 'answer'
+                  ? 'Point at the receiver’s Answer QR code.'
+                  : 'Align the DroidDrop QR code inside the frame to link automatically.'}
             </p>
+            {scanHint && <p className="text-xs text-amber-300">{scanHint}</p>}
             <button
               type="button"
               onClick={() => qrImageInputRef.current?.click()}
               className="haptic-btn min-h-[36px] px-3.5 rounded-xl bg-[#151A1E] hover:bg-[#1D242A] border border-[#DAE8E2]/[0.10] text-zinc-200 text-xs font-medium cursor-pointer"
             >
-              Or scan QR from photo / camera snap
+              Or pick QR screenshot / photo
             </button>
             {photoError && <p className="text-xs text-rose-400">{photoError}</p>}
           </div>
@@ -551,7 +685,10 @@ export function PairingPanel({
       )}
 
       {/* Offline Handshake with Scannable Offer / Answer QR Codes */}
-      <div className="mt-5 rounded-2xl bg-[#06080A] border border-[#DAE8E2]/[0.09] overflow-hidden">
+      <div
+        ref={manualSectionRef}
+        className="mt-5 rounded-2xl bg-[#06080A] border border-[#DAE8E2]/[0.09] overflow-hidden"
+      >
         <button
           type="button"
           onClick={() => setShowManualSDP((v) => !v)}
@@ -577,6 +714,11 @@ export function PairingPanel({
 
         {showManualSDP && (
           <div className="px-4 sm:px-5 pb-5 pt-3 border-t border-[#DAE8E2]/[0.08] space-y-4">
+            {sdpNotice && (
+              <p className="text-xs text-[#5DF2A4] bg-[#5DF2A4]/[0.09] border border-[#5DF2A4]/25 rounded-xl px-3 py-2">
+                {sdpNotice}
+              </p>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Sender Column */}
               <div className="rounded-2xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-4 space-y-3">
@@ -586,6 +728,7 @@ export function PairingPanel({
                   disabled={isGeneratingSignal}
                   onClick={() => {
                     setSdpError(null);
+                    setSdpNotice(null);
                     onGenerateOffer().catch((err) =>
                       setSdpError(err instanceof Error ? err.message : 'Offer generation failed.')
                     );
@@ -596,7 +739,7 @@ export function PairingPanel({
                 </button>
                 {manualOfferCode && (
                   <div className="space-y-2.5">
-                    <SignalQRCanvas value={manualOfferCode} label="Offline WebRTC offer QR code" accent="#5DF2A4" />
+                    <SignalQRCanvas value={manualOfferCode} label="Offline WebRTC offer QR code" />
                     <button
                       type="button"
                       onClick={() => onCopyText(manualOfferCode, 'Offer code')}
@@ -659,7 +802,7 @@ export function PairingPanel({
 
                 {manualAnswerCode && (
                   <div className="space-y-2.5">
-                    <SignalQRCanvas value={manualAnswerCode} label="Offline WebRTC answer QR code" accent="#38BDF8" />
+                    <SignalQRCanvas value={manualAnswerCode} label="Offline WebRTC answer QR code" />
                     <button
                       type="button"
                       onClick={() => onCopyText(manualAnswerCode, 'Answer code')}

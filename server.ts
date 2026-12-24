@@ -17,6 +17,15 @@ const SESSION_TOKEN_REGEX = /^[a-zA-Z0-9_-]{8,40}$/;
 
 type VisibilityMode = 'nearby' | 'hidden';
 
+const NEARBY_RADIUS_METERS = 2000;
+
+interface GeoPoint {
+  lat: number;
+  lng: number;
+  accuracy: number;
+  updatedAt: number;
+}
+
 interface PeerMeta {
   id: string;
   name: string;
@@ -26,6 +35,7 @@ interface PeerMeta {
   visibility: VisibilityMode;
   pairToken: string | null;
   networkKey: string;
+  location: GeoPoint | null;
 }
 
 interface ClientRecord {
@@ -38,6 +48,37 @@ interface ClientRecord {
 
 const clients = new Map<string, ClientRecord>();
 
+function expandIpv6Prefix64(addr: string): string {
+  const clean = addr.split('%')[0].toLowerCase();
+  const halves = clean.split('::');
+  if (halves.length > 2) return clean;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return clean;
+  const full = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (full.length !== 8) return clean;
+  return full
+    .slice(0, 4)
+    .map((h) => h.padStart(4, '0'))
+    .join(':');
+}
+
+function normalizeIpForNetworkKey(rawIp: string): string {
+  let ip = rawIp.trim().toLowerCase();
+  if (ip === '::1' || ip === '::ffff:127.0.0.1' || ip === 'localhost') {
+    return '127.0.0.1';
+  }
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice(7);
+  }
+  // If global/LAN IPv6, group by /64 subnet so devices using privacy addresses on the same Wi-Fi discover each other
+  if (ip.includes(':') && !ip.includes('.')) {
+    return `v6:${expandIpv6Prefix64(ip)}`;
+  }
+  return ip;
+}
+
 // Derive a non-reversible local network key so real devices on the same Wi-Fi/NAT
 // discover each other automatically without exposing raw IP addresses.
 function deriveNetworkKey(req: http.IncomingMessage): string {
@@ -46,7 +87,7 @@ function deriveNetworkKey(req: http.IncomingMessage): string {
     typeof fwd === 'string' && fwd.length > 0
       ? fwd.split(',')[0].trim()
       : req.socket.remoteAddress || 'local';
-  const normalized = rawIp === '::1' || rawIp === '::ffff:127.0.0.1' ? '127.0.0.1' : rawIp;
+  const normalized = normalizeIpForNetworkKey(rawIp);
   return crypto.createHash('sha256').update(`droiddrop-net:${normalized}`).digest('hex').slice(0, 16);
 }
 
@@ -66,28 +107,110 @@ function sanitizePairToken(value: unknown): string | null {
   return SESSION_TOKEN_REGEX.test(trimmed) ? trimmed : null;
 }
 
-function publicPeerView(meta: PeerMeta, scope: 'nearby' | 'link') {
+function sanitizeLocation(value: unknown): GeoPoint | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  const lat = Number(raw.lat);
+  const lng = Number(raw.lng);
+  const accuracy = Number(raw.accuracy ?? 100);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return null;
+  }
+  const safeAccuracy = Number.isFinite(accuracy) ? Math.max(0, Math.min(accuracy, 50_000)) : 500;
+  return {
+    lat,
+    lng,
+    accuracy: safeAccuracy,
+    updatedAt: Date.now(),
+  };
+}
+
+function haversineMeters(a: GeoPoint, b: GeoPoint): number {
+  const R = 6_371_000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLng = Math.sin(dLng / 2);
+  const h =
+    sinLat * sinLat +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+function roundApproxDistance(meters: number): number {
+  if (meters < 15) return 10;
+  if (meters < 100) return Math.round(meters / 10) * 10;
+  if (meters < 500) return Math.round(meters / 25) * 25;
+  return Math.round(meters / 50) * 50;
+}
+
+interface PeerMatch {
+  scope: 'nearby' | 'link';
+  matchedBy: 'wifi' | 'location' | 'link';
+  distanceMeters?: number;
+}
+
+function publicPeerView(meta: PeerMeta, match: PeerMatch) {
   return {
     id: meta.id,
     name: meta.name,
     model: meta.model,
     osVersion: meta.osVersion,
     networkType: meta.networkType,
-    scope,
+    scope: match.scope,
+    matchedBy: match.matchedBy,
+    ...(typeof match.distanceMeters === 'number' ? { distanceMeters: match.distanceMeters } : {}),
   };
 }
 
-function canSeePeer(viewer: PeerMeta, target: PeerMeta): 'nearby' | 'link' | null {
+function canSeePeer(viewer: PeerMeta, target: PeerMeta): PeerMatch | null {
   if (viewer.id === target.id) return null;
-  if (target.visibility === 'hidden') return null;
-  // Shared QR / link token connects devices across different networks automatically
+  // Shared QR / link token connects devices explicitly across any network, even when hidden
   if (viewer.pairToken && target.pairToken && viewer.pairToken === target.pairToken) {
-    return 'link';
+    return { scope: 'link', matchedBy: 'link' };
   }
+  if (target.visibility === 'hidden' || viewer.visibility === 'hidden') return null;
+
   // Same Wi-Fi / local network automatic discovery (AirDrop / Quick Share style)
-  if (viewer.visibility === 'nearby' && target.visibility === 'nearby' && viewer.networkKey === target.networkKey) {
-    return 'nearby';
+  if (viewer.networkKey === target.networkKey) {
+    const distanceMeters =
+      viewer.location && target.location
+        ? roundApproxDistance(haversineMeters(viewer.location, target.location))
+        : undefined;
+    return { scope: 'nearby', matchedBy: 'wifi', distanceMeters };
   }
+
+  // GPS / Location-permission proximity matching across different networks (e.g. 5G + Wi-Fi)
+  if (viewer.location && target.location) {
+    const maxAgeMs = 15 * 60_000;
+    const now = Date.now();
+    const fresh =
+      now - viewer.location.updatedAt <= maxAgeMs &&
+      now - target.location.updatedAt <= maxAgeMs;
+    if (fresh) {
+      const dist = haversineMeters(viewer.location, target.location);
+      const allowedRadius = Math.max(
+        NEARBY_RADIUS_METERS,
+        Math.min(5000, Math.max(viewer.location.accuracy, target.location.accuracy) * 1.25)
+      );
+      if (dist <= allowedRadius) {
+        return {
+          scope: 'nearby',
+          matchedBy: 'location',
+          distanceMeters: roundApproxDistance(dist),
+        };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -101,9 +224,9 @@ function broadcastPresence() {
   for (const [viewerId, viewerRecord] of clients.entries()) {
     const visible: ReturnType<typeof publicPeerView>[] = [];
     for (const [, targetRecord] of clients.entries()) {
-      const scope = canSeePeer(viewerRecord.meta, targetRecord.meta);
-      if (scope) {
-        visible.push(publicPeerView(targetRecord.meta, scope));
+      const match = canSeePeer(viewerRecord.meta, targetRecord.meta);
+      if (match) {
+        visible.push(publicPeerView(targetRecord.meta, match));
       }
       if (visible.length >= MAX_PEERS_PER_SCOPE) break;
     }
@@ -159,6 +282,7 @@ async function startServer() {
         visibility: 'nearby',
         pairToken: null,
         networkKey,
+        location: null,
       },
       lastHeartbeat: Date.now(),
       msgCountWindow: 0,
@@ -200,6 +324,24 @@ async function startServer() {
         record.meta.networkType = sanitizeText(parsed.networkType, 'WebRTC Direct', 20);
         record.meta.visibility = sanitizeVisibility(parsed.visibility);
         record.meta.pairToken = sanitizePairToken(parsed.pairToken);
+        if (parsed.location !== undefined) {
+          record.meta.location = sanitizeLocation(parsed.location);
+        }
+        broadcastPresence();
+        return;
+      }
+
+      if (msgType === 'location') {
+        const nextLoc = sanitizeLocation(parsed);
+        if (nextLoc) {
+          record.meta.location = nextLoc;
+          broadcastPresence();
+        }
+        return;
+      }
+
+      if (msgType === 'location:clear') {
+        record.meta.location = null;
         broadcastPresence();
         return;
       }

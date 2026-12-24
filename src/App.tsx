@@ -836,6 +836,7 @@ export default function App() {
               visibility={visibility}
               wsStatus={webrtc.wsStatus}
               rtcState={webrtc.rtcState}
+              locationState={webrtc.locationState}
               isOnline={isOnline}
               activeThroughputBps={activeThroughputBps}
               latencyMs={webrtc.liveLatencyMs}
@@ -849,6 +850,8 @@ export default function App() {
               onTriggerFolderPicker={handleTriggerFolderPicker}
               onOpenPairModal={() => handleOpenPairModal('show', false)}
               onOpenOfflinePair={() => handleOpenPairModal('show', true)}
+              onRefreshDiscovery={webrtc.refreshDiscovery}
+              onRequestLocation={webrtc.requestLocationPermission}
               onSendTextBeam={handleSendTextBeam}
               onCopyText={handleCopyText}
               onFilesDropped={sendFiles}

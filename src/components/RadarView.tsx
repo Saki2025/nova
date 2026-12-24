@@ -4,8 +4,10 @@ import {
   EyeOff,
   FolderUp,
   Lock,
+  MapPin,
   MessageSquareText,
   QrCode,
+  RefreshCw,
   Send,
   Smartphone,
   Upload,
@@ -14,10 +16,16 @@ import {
   X,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { PeerDevice, TextBeamMessage, VisibilityMode } from '../types/transfer';
+import type { LocationPermissionState, PeerDevice, TextBeamMessage, VisibilityMode } from '../types/transfer';
 import { formatThroughputMbps } from '../utils/format';
 import { extractDroppedItems, type RelativeFileEntry } from '../utils/zip';
 import { TextBeamPanel } from './TextBeamPanel';
+
+function formatApproxDistance(meters?: number): string | null {
+  if (typeof meters !== 'number' || !Number.isFinite(meters)) return null;
+  if (meters >= 1000) return `~${(meters / 1000).toFixed(1)} km`;
+  return `~${meters} m`;
+}
 
 interface RadarViewProps {
   localName: string;
@@ -26,6 +34,7 @@ interface RadarViewProps {
   visibility: VisibilityMode;
   wsStatus: 'connecting' | 'online' | 'offline';
   rtcState: 'idle' | 'connecting' | 'connected' | 'failed';
+  locationState: LocationPermissionState;
   isOnline: boolean;
   activeThroughputBps: number;
   latencyMs: number;
@@ -39,6 +48,8 @@ interface RadarViewProps {
   onTriggerFolderPicker: () => void;
   onOpenPairModal: () => void;
   onOpenOfflinePair: () => void;
+  onRefreshDiscovery: () => void;
+  onRequestLocation: () => void;
   onSendTextBeam: (content: string, label: string, kind: 'text' | 'url' | 'wifi') => Promise<void>;
   onCopyText: (text: string, label: string) => void;
   onFilesDropped: (files: File[]) => void;
@@ -52,6 +63,7 @@ export function RadarView({
   visibility,
   wsStatus,
   rtcState,
+  locationState,
   isOnline,
   activeThroughputBps,
   latencyMs,
@@ -65,6 +77,8 @@ export function RadarView({
   onTriggerFolderPicker,
   onOpenPairModal,
   onOpenOfflinePair,
+  onRefreshDiscovery,
+  onRequestLocation,
   onSendTextBeam,
   onCopyText,
   onFilesDropped,
@@ -247,17 +261,25 @@ export function RadarView({
               <span className="truncate font-medium">
                 {!isOnline
                   ? 'Offline · Local Wi-Fi ready'
-                  : peers.length > 1
-                    ? `${selectedPeers.length} of ${peers.length} selected`
-                    : rtcState === 'connected'
-                      ? 'Direct link encrypted'
-                      : visibility === 'hidden'
-                        ? 'Hidden from nearby phones'
-                        : 'Scanning nearby…'}
+                  : wsStatus === 'offline'
+                    ? 'Radar disconnected'
+                    : wsStatus === 'connecting'
+                      ? 'Connecting to radar…'
+                      : peers.length > 1
+                        ? `${selectedPeers.length} of ${peers.length} selected`
+                        : rtcState === 'connected'
+                          ? 'Direct link encrypted'
+                          : visibility === 'hidden'
+                            ? 'Hidden from nearby phones'
+                            : peers.length === 1
+                              ? '1 device nearby'
+                              : locationState === 'granted'
+                                ? 'Live · GPS & Wi-Fi radar'
+                                : 'Live · Same Wi-Fi only'}
               </span>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
               {peers.length > 1 && (
                 <button
                   type="button"
@@ -267,6 +289,44 @@ export function RadarView({
                   {allSelected ? 'Clear' : 'All'}
                 </button>
               )}
+              <button
+                type="button"
+                onClick={onRequestLocation}
+                disabled={locationState === 'requesting'}
+                className={`haptic-btn min-h-[34px] px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  locationState === 'granted'
+                    ? 'bg-[#0C291C]/90 border-[#5DF2A4]/40 text-[#5DF2A4]'
+                    : locationState === 'denied'
+                      ? 'bg-rose-500/[0.12] border-rose-400/35 text-rose-300'
+                      : 'bg-[#151A1E]/90 hover:bg-[#1D242A] border-[#38BDF8]/35 text-[#7DD3FC]'
+                }`}
+                aria-label="Enable GPS nearby discovery"
+                title={
+                  locationState === 'granted'
+                    ? 'GPS nearby discovery active — tap to refresh location'
+                    : 'Allow location to find nearby phones across Wi-Fi and mobile data'
+                }
+              >
+                <MapPin className={`w-3.5 h-3.5 ${locationState === 'requesting' ? 'animate-pulse' : ''}`} />
+                <span className="hidden sm:inline">
+                  {locationState === 'granted'
+                    ? 'GPS On'
+                    : locationState === 'requesting'
+                      ? 'Locating…'
+                      : locationState === 'denied'
+                        ? 'Blocked'
+                        : 'Location'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={onRefreshDiscovery}
+                className="haptic-btn min-w-[34px] min-h-[34px] rounded-xl bg-[#151A1E]/90 hover:bg-[#1D242A] border border-[#DAE8E2]/[0.12] text-zinc-300 hover:text-[#5DF2A4] flex items-center justify-center cursor-pointer"
+                aria-label="Refresh nearby discovery"
+                title="Refresh nearby devices"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${wsStatus === 'connecting' ? 'animate-spin text-[#5DF2A4]' : ''}`} />
+              </button>
               <button
                 type="button"
                 onClick={onOpenPairModal}
@@ -372,7 +432,7 @@ export function RadarView({
                   type="button"
                   onClick={() => onTogglePeer(peer)}
                   aria-pressed={isSelected}
-                  className="animate-float-node absolute z-20 flex flex-col items-center group cursor-pointer focus-visible:outline-none min-w-[60px] min-h-[60px]"
+                  className="animate-float-node absolute z-20 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center group cursor-pointer focus-visible:outline-none min-w-[60px] min-h-[60px]"
                   style={{
                     left: `${Math.max(16, Math.min(84, xPct))}%`,
                     top: `${Math.max(17, Math.min(83, yPct))}%`,
@@ -408,21 +468,31 @@ export function RadarView({
                       {peer.name}
                     </div>
                     <div className="text-[10px] text-zinc-400 mt-0.5 whitespace-nowrap">
-                      {isSelected ? 'Selected' : isConnected ? 'Paired' : 'Tap'}
+                      {isSelected
+                        ? 'Selected'
+                        : isConnected
+                          ? 'Paired'
+                          : formatApproxDistance(peer.distanceMeters) || 'Tap'}
                     </div>
                   </div>
                 </button>
               );
             })}
 
-            {/* Empty / Offline guidance */}
+            {/* Empty / Offline / Location Permission guidance */}
             {peers.length === 0 && (
               <div className="absolute bottom-3 left-3 right-3 z-20 flex justify-center">
                 <div className="bg-[#06080A]/90 border border-[#DAE8E2]/[0.10] rounded-2xl px-3.5 py-2.5 backdrop-blur-md flex items-center gap-3 max-w-md w-full justify-between">
                   <p className="text-[11px] sm:text-xs text-zinc-300 leading-snug">
                     {!isOnline
-                      ? 'No internet? Pair directly over local Wi-Fi using manual handshake.'
-                      : 'Open DroidDrop on another device on this Wi-Fi — or scan a QR code.'}
+                      ? 'No internet? Pair directly over local Wi-Fi using Offline QR Handshake.'
+                      : wsStatus === 'offline'
+                        ? 'Could not reach nearby radar. Tap refresh to reconnect.'
+                        : locationState === 'denied'
+                          ? 'Location is blocked. Allow it in browser settings — or use QR to pair.'
+                          : locationState !== 'granted'
+                            ? 'Allow Location so phones nearby show up even across Wi-Fi & 5G.'
+                            : 'GPS radar is live. Open DroidDrop on another nearby phone — or use QR.'}
                   </p>
                   {!isOnline ? (
                     <button
@@ -431,6 +501,16 @@ export function RadarView({
                       className="haptic-btn min-h-[36px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#1A1202] text-[11px] font-bold whitespace-nowrap cursor-pointer shrink-0"
                     >
                       Pair Offline
+                    </button>
+                  ) : locationState !== 'granted' && locationState !== 'unavailable' ? (
+                    <button
+                      type="button"
+                      disabled={locationState === 'requesting'}
+                      onClick={onRequestLocation}
+                      className="haptic-btn min-h-[36px] px-3 rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-60 text-[#03131E] text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                      {locationState === 'requesting' ? 'Allow…' : 'Allow GPS'}
                     </button>
                   ) : (
                     <button
@@ -606,7 +686,12 @@ export function RadarView({
                             {peer.name}
                           </h2>
                           <p className="text-[11px] text-zinc-400 truncate">
-                            {peer.scope === 'link' ? 'QR link' : 'Same Wi-Fi'} ·{' '}
+                            {peer.scope === 'link'
+                              ? 'QR link'
+                              : peer.matchedBy === 'location'
+                                ? `Nearby GPS${formatApproxDistance(peer.distanceMeters) ? ` (${formatApproxDistance(peer.distanceMeters)})` : ''}`
+                                : `Same Wi-Fi${formatApproxDistance(peer.distanceMeters) ? ` (${formatApproxDistance(peer.distanceMeters)})` : ''}`}{' '}
+                            ·{' '}
                             <span className={peer.connectionState === 'connected' ? 'text-[#5DF2A4]' : 'text-zinc-400'}>
                               {peer.connectionState === 'connected' ? 'Paired' : 'Ready'}
                             </span>

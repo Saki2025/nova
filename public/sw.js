@@ -1,6 +1,6 @@
-const SHELL_CACHE = 'droiddrop-shell-v2';
-const FONT_CACHE = 'droiddrop-fonts-v2';
-const RUNTIME_CACHE = 'droiddrop-runtime-v2';
+const SHELL_CACHE = 'droiddrop-shell-v4';
+const FONT_CACHE = 'droiddrop-fonts-v4';
+const RUNTIME_CACHE = 'droiddrop-runtime-v4';
 const ACTIVE_CACHES = [SHELL_CACHE, FONT_CACHE, RUNTIME_CACHE];
 
 const CORE_SHELL_ASSETS = [
