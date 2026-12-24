@@ -133,6 +133,9 @@ export default function App() {
     const fromUrl = params.get('join')?.trim() ?? '';
     return /^[a-zA-Z0-9_-]{8,40}$/.test(fromUrl) ? fromUrl : generatePairToken();
   });
+  const [pairPin, setPairPin] = useState<string>(() =>
+    String(Math.floor(100000 + Math.random() * 900000))
+  );
 
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [textBeams, setTextBeams] = useState<TextBeamMessage[]>([]);
@@ -324,6 +327,7 @@ export default function App() {
     localNetwork: networkLabel,
     visibility,
     pairToken,
+    pairPin,
     onTransferUpsert: upsertTransfer,
     onTransferPatch: patchTransfer,
     onFileReceivedBlob: handleFileReceivedBlob,
@@ -627,6 +631,22 @@ export default function App() {
     [pushToast]
   );
 
+  const handlePinEntered = useCallback(
+    (pin: string) => {
+      setPairPin(pin);
+      setPairModalOpen(false);
+      setActiveTab('radar');
+      pushToast('PIN entered', `Linking with device using PIN ${pin.slice(0, 3)} ${pin.slice(3)}…`, 'emerald');
+    },
+    [pushToast]
+  );
+
+  const handleRefreshPin = useCallback(() => {
+    const next = String(Math.floor(100000 + Math.random() * 900000));
+    setPairPin(next);
+    pushToast('New PIN generated', `Share ${next.slice(0, 3)} ${next.slice(3)} to pair.`, 'emerald');
+  }, [pushToast]);
+
   const handleInstallApp = useCallback(() => {
     install().then((accepted) => {
       if (accepted) {
@@ -865,6 +885,7 @@ export default function App() {
           <div key="pair" className="animate-view-in flex-1 flex flex-col">
             <PairingPanel
               pairToken={pairToken}
+              pairPin={pairPin}
               defaultMode={pairDefaultMode}
               defaultExpandManual={expandManualOnOpen || !isOnline}
               connectedLinkCount={connectedLinkCount}
@@ -877,6 +898,8 @@ export default function App() {
                 setPairToken(generatePairToken());
                 pushToast('QR code refreshed', 'Share the new QR code to connect.', 'emerald');
               }}
+              onRefreshPin={handleRefreshPin}
+              onPinEntered={handlePinEntered}
               onTokenScanned={handleTokenScanned}
               onCopyText={handleCopyText}
               onGenerateOffer={webrtc.generateManualOffer}
@@ -1008,6 +1031,7 @@ export default function App() {
           defaultExpandManual={expandManualOnOpen}
           onClose={() => setPairModalOpen(false)}
           pairToken={pairToken}
+          pairPin={pairPin}
           connectedLinkCount={connectedLinkCount}
           rtcState={webrtc.rtcState}
           manualOfferCode={webrtc.manualOfferCode}
@@ -1018,6 +1042,8 @@ export default function App() {
             setPairToken(generatePairToken());
             pushToast('QR code refreshed', 'Share the new QR code to connect.', 'emerald');
           }}
+          onRefreshPin={handleRefreshPin}
+          onPinEntered={handlePinEntered}
           onTokenScanned={handleTokenScanned}
           onCopyText={handleCopyText}
           onGenerateOffer={webrtc.generateManualOffer}

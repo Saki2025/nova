@@ -426,7 +426,7 @@ export function TransferDashboard({
               <p className="text-sm text-zinc-400 max-w-sm mt-1.5 leading-relaxed">
                 {hasPeers
                   ? 'Drop files or a whole folder to beam them directly over encrypted WebRTC.'
-                  : 'Open DroidDrop on another device or scan an offline QR to begin.'}
+                  : 'Open DroidDrop on another device or pair with a 6-digit PIN to begin.'}
               </p>
               <div className="mt-6 flex items-center gap-2.5">
                 <button

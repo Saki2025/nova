@@ -247,7 +247,7 @@ export function DeviceSheet({
               }}
               className="haptic-btn flex-1 min-h-[40px] rounded-xl bg-[#151A1E] hover:bg-[#1D242A] border border-[#DAE8E2]/[0.10] text-[#38BDF8] text-xs font-semibold cursor-pointer whitespace-nowrap"
             >
-              Offline QR Handshake
+              Pair with 6-digit PIN
             </button>
             {vaultCount > 0 && (
               <button

@@ -487,14 +487,14 @@ export function RadarView({
                 <div className="bg-[#06080A]/90 border border-[#DAE8E2]/[0.10] rounded-2xl px-3.5 py-2.5 backdrop-blur-md flex items-center gap-3 max-w-md w-full justify-between">
                   <p className="text-[11px] sm:text-xs text-zinc-300 leading-snug">
                     {!isOnline
-                      ? 'No internet? Pair directly over local Wi-Fi using Offline QR Handshake.'
+                      ? 'No internet? Open PIN Pairing to connect directly over local Wi-Fi.'
                       : wsStatus === 'offline'
-                        ? signalError || 'Could not reach nearby radar. Tap refresh or use Offline QR.'
+                        ? signalError || 'Could not reach nearby radar. Tap refresh or pair with PIN.'
                         : locationState === 'denied'
-                          ? 'Location is blocked. Allow it in browser settings — or use QR to pair.'
+                          ? 'Location is blocked. Allow it in browser settings — or pair with PIN/QR.'
                           : locationState !== 'granted'
                             ? 'Allow Location so phones nearby show up even across Wi-Fi & 5G.'
-                            : 'GPS radar is live. Open DroidDrop on another nearby phone — or use QR.'}
+                            : 'GPS radar is live. Open DroidDrop on another nearby phone — or pair with PIN.'}
                   </p>
                   {!isOnline || wsStatus === 'offline' ? (
                     <button
@@ -502,7 +502,7 @@ export function RadarView({
                       onClick={onOpenOfflinePair}
                       className="haptic-btn min-h-[36px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#1A1202] text-[11px] font-bold whitespace-nowrap cursor-pointer shrink-0"
                     >
-                      Offline QR
+                      Pair PIN
                     </button>
                   ) : locationState !== 'granted' && locationState !== 'unavailable' ? (
                     <button

@@ -131,6 +131,7 @@ interface UseWebRTCPeerOptions {
   localNetwork: string;
   visibility: VisibilityMode;
   pairToken: string;
+  pairPin: string;
   onTransferUpsert: (item: TransferItem) => void;
   onTransferPatch: (id: string, patch: Partial<TransferItem>) => void;
   onFileReceivedBlob?: (meta: {
@@ -254,6 +255,7 @@ export function useWebRTCPeer({
   localNetwork,
   visibility,
   pairToken,
+  pairPin,
   onTransferUpsert,
   onTransferPatch,
   onFileReceivedBlob,
@@ -289,7 +291,7 @@ export function useWebRTCPeer({
   const transferPeerMapRef = useRef<Map<string, string>>(new Map());
   const knownPeerIdsRef = useRef<Set<string>>(new Set());
 
-  const identityRef = useRef({ localName, localModel, localOs, localNetwork, visibility, pairToken });
+  const identityRef = useRef({ localName, localModel, localOs, localNetwork, visibility, pairToken, pairPin });
   const callbacksRef = useRef({ onTransferUpsert, onTransferPatch, onFileReceivedBlob, onTextReceived, onToast });
 
   const syncConnectedSnapshot = useCallback(() => {
@@ -322,7 +324,7 @@ export function useWebRTCPeer({
   }, []);
 
   useEffect(() => {
-    identityRef.current = { localName, localModel, localOs, localNetwork, visibility, pairToken };
+    identityRef.current = { localName, localModel, localOs, localNetwork, visibility, pairToken, pairPin };
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
@@ -334,13 +336,14 @@ export function useWebRTCPeer({
           networkType: localNetwork,
           visibility,
           pairToken,
+          pin: pairPin,
           ...(locationRef.current ? { location: locationRef.current } : {}),
         })
       );
     } else if (!ws || ws.readyState === WebSocket.CLOSED) {
       reconnectNowRef.current?.();
     }
-  }, [localName, localModel, localOs, localNetwork, visibility, pairToken]);
+  }, [localName, localModel, localOs, localNetwork, visibility, pairToken, pairPin]);
 
   const sendLocationToServer = useCallback((coords: { lat: number; lng: number; accuracy: number }) => {
     locationRef.current = coords;
@@ -1043,21 +1046,22 @@ export function useWebRTCPeer({
             networkType: id.localNetwork,
             visibility: id.visibility,
             pairToken: id.pairToken,
+            pin: id.pairPin,
             ...(locationRef.current ? { location: locationRef.current } : {}),
           }),
         });
         const contentType = res.headers.get('content-type') || '';
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {
-            throw new Error('Sign in required on this private preview URL. Publish the app or use Offline QR.');
+            throw new Error('Sign in required on this private preview URL. Publish the app or use an offline text code.');
           }
           if (res.status === 404) {
-            throw new Error('Radar server unavailable on this URL (404). Open the live URL or use Offline QR.');
+            throw new Error('Radar server unavailable on this URL (404). Open the live URL or use an offline text code.');
           }
           throw new Error(`Radar server returned HTTP ${res.status}.`);
         }
         if (!contentType.includes('application/json')) {
-          throw new Error('Sign in required on this private preview URL. Publish the app or use Offline QR.');
+          throw new Error('Sign in required on this private preview URL. Publish the app or use an offline text code.');
         }
         const data = (await res.json()) as {
           selfId?: string;
@@ -1132,6 +1136,7 @@ export function useWebRTCPeer({
             networkType: id.localNetwork,
             visibility: id.visibility,
             pairToken: id.pairToken,
+            pin: id.pairPin,
             ...(locationRef.current ? { location: locationRef.current } : {}),
           })
         );
@@ -1187,6 +1192,7 @@ export function useWebRTCPeer({
             networkType: id.localNetwork,
             visibility: id.visibility,
             pairToken: id.pairToken,
+            pin: id.pairPin,
             ...(locationRef.current ? { location: locationRef.current } : {}),
           })
         );

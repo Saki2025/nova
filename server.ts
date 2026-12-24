@@ -14,6 +14,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_PEERS_PER_SCOPE = 40;
 const SESSION_TOKEN_REGEX = /^[a-zA-Z0-9_-]{8,40}$/;
+const PIN_REGEX = /^\d{6}$/;
 
 type VisibilityMode = 'nearby' | 'hidden';
 
@@ -34,6 +35,7 @@ interface PeerMeta {
   networkType: string;
   visibility: VisibilityMode;
   pairToken: string | null;
+  pin: string | null;
   networkKey: string;
   location: GeoPoint | null;
 }
@@ -109,6 +111,12 @@ function sanitizePairToken(value: unknown): string | null {
   return SESSION_TOKEN_REGEX.test(trimmed) ? trimmed : null;
 }
 
+function sanitizePin(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const digits = value.replace(/\D/g, '');
+  return PIN_REGEX.test(digits) ? digits : null;
+}
+
 function sanitizeLocation(value: unknown): GeoPoint | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
@@ -175,8 +183,11 @@ function publicPeerView(meta: PeerMeta, match: PeerMatch) {
 
 function canSeePeer(viewer: PeerMeta, target: PeerMeta): PeerMatch | null {
   if (viewer.id === target.id) return null;
-  // Shared QR / link token connects devices explicitly across any network, even when hidden
+  // Shared QR / link token or 6-digit PIN connects devices explicitly across any network, even when hidden
   if (viewer.pairToken && target.pairToken && viewer.pairToken === target.pairToken) {
+    return { scope: 'link', matchedBy: 'link' };
+  }
+  if (viewer.pin && target.pin && viewer.pin === target.pin) {
     return { scope: 'link', matchedBy: 'link' };
   }
   if (target.visibility === 'hidden' || viewer.visibility === 'hidden') return null;
@@ -302,6 +313,7 @@ async function startServer() {
           networkType: 'WebRTC Direct',
           visibility: 'nearby',
           pairToken: null,
+          pin: null,
           networkKey: deriveNetworkKey(req),
           location: null,
         },
@@ -317,6 +329,7 @@ async function startServer() {
       n: record.meta.name,
       v: record.meta.visibility,
       t: record.meta.pairToken,
+      p: record.meta.pin,
       l: record.meta.location ? [record.meta.location.lat, record.meta.location.lng] : null,
     });
 
@@ -328,6 +341,9 @@ async function startServer() {
     record.meta.networkType = sanitizeText(body.networkType, record.meta.networkType || 'WebRTC Direct', 20);
     record.meta.visibility = sanitizeVisibility(body.visibility);
     record.meta.pairToken = sanitizePairToken(body.pairToken);
+    if (body.pin !== undefined) {
+      record.meta.pin = sanitizePin(body.pin);
+    }
     if (body.location !== undefined) {
       const nextLoc = sanitizeLocation(body.location);
       if (nextLoc) record.meta.location = nextLoc;
@@ -337,6 +353,7 @@ async function startServer() {
       n: record.meta.name,
       v: record.meta.visibility,
       t: record.meta.pairToken,
+      p: record.meta.pin,
       l: record.meta.location ? [record.meta.location.lat, record.meta.location.lng] : null,
     });
 
@@ -429,6 +446,7 @@ async function startServer() {
         networkType: 'WebRTC Direct',
         visibility: 'nearby',
         pairToken: null,
+        pin: null,
         networkKey,
         location: null,
       },
@@ -472,6 +490,9 @@ async function startServer() {
         record.meta.networkType = sanitizeText(parsed.networkType, 'WebRTC Direct', 20);
         record.meta.visibility = sanitizeVisibility(parsed.visibility);
         record.meta.pairToken = sanitizePairToken(parsed.pairToken);
+        if (parsed.pin !== undefined) {
+          record.meta.pin = sanitizePin(parsed.pin);
+        }
         if (parsed.location !== undefined) {
           record.meta.location = sanitizeLocation(parsed.location);
         }

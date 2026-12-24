@@ -15,32 +15,6 @@ import {
 import QRCode from 'qrcode';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-function SignalQRCanvas({ value, label }: { value: string; label: string }) {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  useEffect(() => {
-    const canvas = ref.current;
-    if (!canvas || !value) return;
-    QRCode.toCanvas(canvas, value, {
-      margin: 3,
-      width: 264,
-      color: {
-        dark: '#000000',
-        light: '#FFFFFF',
-      },
-      errorCorrectionLevel: 'L',
-    }).catch(() => undefined);
-  }, [value]);
-  return (
-    <div className="mx-auto w-[276px] max-w-full aspect-square rounded-2xl border border-white/20 bg-white p-1.5 flex items-center justify-center shadow-lg">
-      <canvas
-        ref={ref}
-        className="w-full h-full rounded-xl [image-rendering:pixelated]"
-        aria-label={label}
-      />
-    </div>
-  );
-}
-
 interface BarcodeDetectorLike {
   detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
 }
@@ -59,6 +33,7 @@ function createQrDetector(): BarcodeDetectorLike | null {
 
 interface PairingPanelProps {
   pairToken: string;
+  pairPin: string;
   defaultMode?: 'show' | 'scan';
   defaultExpandManual?: boolean;
   connectedLinkCount?: number;
@@ -68,6 +43,8 @@ interface PairingPanelProps {
   manualPeerName: string | null;
   isGeneratingSignal: boolean;
   onRefreshLink: () => void;
+  onRefreshPin: () => void;
+  onPinEntered: (pin: string) => void;
   onTokenScanned: (token: string) => void;
   onCopyText: (text: string, label: string) => void;
   onGenerateOffer: () => Promise<string>;
@@ -103,6 +80,7 @@ function isOfflineSdpCode(raw: string): boolean {
 
 export function PairingPanel({
   pairToken,
+  pairPin,
   defaultMode = 'show',
   defaultExpandManual = false,
   connectedLinkCount = 0,
@@ -112,6 +90,8 @@ export function PairingPanel({
   manualPeerName,
   isGeneratingSignal,
   onRefreshLink,
+  onRefreshPin,
+  onPinEntered,
   onTokenScanned,
   onCopyText,
   onGenerateOffer,
@@ -141,6 +121,9 @@ export function PairingPanel({
   const [pasteLinkInput, setPasteLinkInput] = useState('');
   const [pasteLinkError, setPasteLinkError] = useState<string | null>(null);
   const [showManualSDP, setShowManualSDP] = useState(defaultExpandManual);
+  const [showRawCodes, setShowRawCodes] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
   const [incomingOfferInput, setIncomingOfferInput] = useState('');
   const [incomingAnswerInput, setIncomingAnswerInput] = useState('');
   const [sdpError, setSdpError] = useState<string | null>(null);
@@ -228,17 +211,17 @@ export function PairingPanel({
 
         if (treatAsAnswer) {
           setIncomingAnswerInput(cleaned);
-          setSdpNotice('Answer QR scanned — connecting directly…');
+          setSdpNotice('Answer code detected — connecting directly…');
           acceptAnswerCb(cleaned).catch((err) => {
             setSdpNotice(null);
-            setSdpError(err instanceof Error ? err.message : 'Could not apply answer QR.');
+            setSdpError(err instanceof Error ? err.message : 'Could not apply answer code.');
           });
         } else {
           setIncomingOfferInput(cleaned);
-          setSdpNotice('Offer QR scanned — show the Answer QR below to the sender.');
+          setSdpNotice('Offer code detected — copy the Answer code below back to the sender.');
           acceptOfferCb(cleaned).catch((err) => {
             setSdpNotice(null);
-            setSdpError(err instanceof Error ? err.message : 'Could not read offer QR.');
+            setSdpError(err instanceof Error ? err.message : 'Could not read offer code.');
           });
         }
         setScanTarget('auto');
@@ -590,7 +573,7 @@ export function PairingPanel({
           </p>
           {isPrivatePreview && (
             <p className="text-[11px] text-amber-300 bg-amber-400/[0.10] border border-amber-400/25 rounded-xl px-3 py-2 mt-3 max-w-sm leading-snug">
-              You are on a private preview link. Publish DroidDrop first to scan this QR from another phone — or use <strong>Offline QR Handshake</strong> below right now.
+              You are on a private preview link. Publish DroidDrop first so another phone can scan this link or join by PIN.
             </p>
           )}
 
@@ -728,7 +711,7 @@ export function PairingPanel({
         </div>
       )}
 
-      {/* Offline Handshake with Scannable Offer / Answer QR Codes */}
+      {/* 6-Digit PIN Pairing (replaces complex offline QR codes) */}
       <div
         ref={manualSectionRef}
         className="mt-5 rounded-2xl bg-[#06080A] border border-[#DAE8E2]/[0.09] overflow-hidden"
@@ -739,13 +722,13 @@ export function PairingPanel({
           className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-white/[0.02] transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-[#38BDF8] shrink-0" />
+            <ShieldCheck className="w-4 h-4 text-[#5DF2A4] shrink-0" />
             <div>
               <p className="text-xs sm:text-sm font-semibold text-[#ECF3F0]">
-                Offline QR Handshake
+                Pair with 6-digit PIN
               </p>
               <p className="text-[11px] text-zinc-500 mt-0.5">
-                Pair two phones with zero internet using scannable Offer & Answer QR codes
+                Quickly link two phones by typing a 6-digit PIN — no QR scanning needed
               </p>
             </div>
           </div>
@@ -758,126 +741,186 @@ export function PairingPanel({
 
         {showManualSDP && (
           <div className="px-4 sm:px-5 pb-5 pt-3 border-t border-[#DAE8E2]/[0.08] space-y-4">
-            {sdpNotice && (
-              <p className="text-xs text-[#5DF2A4] bg-[#5DF2A4]/[0.09] border border-[#5DF2A4]/25 rounded-xl px-3 py-2">
-                {isGeneratingSignal ? 'Generating Answer QR…' : sdpNotice}
-              </p>
-            )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Sender Column */}
-              <div className="rounded-2xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-4 space-y-3">
-                <p className="text-xs font-semibold text-[#5DF2A4]">1. Sender — Show Offer QR</p>
-                <button
-                  type="button"
-                  disabled={isGeneratingSignal}
-                  onClick={() => {
-                    setSdpError(null);
-                    setSdpNotice(null);
-                    onGenerateOffer().catch((err) =>
-                      setSdpError(err instanceof Error ? err.message : 'Offer generation failed.')
-                    );
-                  }}
-                  className="haptic-btn w-full min-h-[40px] rounded-xl bg-[#5DF2A4] hover:bg-[#7FF6B8] text-[#05140C] text-xs font-bold cursor-pointer disabled:opacity-50"
-                >
-                  {isGeneratingSignal ? 'Creating Offer QR…' : manualOfferCode ? 'Regenerate Offer QR' : 'Create Offer QR'}
-                </button>
-                {manualOfferCode && (
-                  <div className="space-y-2.5">
-                    <SignalQRCanvas value={manualOfferCode} label="Offline WebRTC offer QR code" />
-                    <button
-                      type="button"
-                      onClick={() => onCopyText(manualOfferCode, 'Offer code')}
-                      className="w-full text-[11px] font-medium text-[#5DF2A4] hover:underline flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" />
-                      Copy offer text fallback
-                    </button>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  disabled={!manualOfferCode}
-                  onClick={() => {
-                    setSdpError(null);
-                    setScanTarget('answer');
-                    setMode('scan');
-                  }}
-                  className="haptic-btn w-full min-h-[40px] rounded-xl bg-[#151A1E] hover:bg-[#1D242A] disabled:opacity-40 border border-[#DAE8E2]/[0.12] text-[#ECF3F0] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Camera className="w-3.5 h-3.5 text-[#38BDF8]" />
-                  Scan Answer QR
-                </button>
-
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={incomingAnswerInput}
-                    onChange={(e) => setIncomingAnswerInput(e.target.value)}
-                    placeholder="Or paste answer code…"
-                    className="flex-1 h-9 px-3 rounded-lg bg-[#06080A] border border-[#DAE8E2]/[0.10] text-xs font-mono text-zinc-200 placeholder:font-sans placeholder:text-zinc-500"
-                  />
+              {/* Show Your PIN */}
+              <div className="rounded-2xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-4 flex flex-col justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold text-[#5DF2A4]">Your Pairing PIN</p>
+                  <p className="text-[11px] text-zinc-500 mt-0.5">
+                    Share this 6-digit PIN with the other phone
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#06080A] border border-[#5DF2A4]/30 py-3.5 text-center font-mono text-3xl sm:text-4xl font-bold tracking-[0.22em] text-[#ECF3F0] tabular-nums select-all">
+                  {pairPin.slice(0, 3)} {pairPin.slice(3)}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    disabled={!incomingAnswerInput.trim() || !manualOfferCode}
-                    onClick={handleAcceptAnswer}
-                    className="haptic-btn h-9 px-3 rounded-lg bg-[#192026] disabled:opacity-40 border border-[#DAE8E2]/[0.12] text-zinc-100 text-[11px] font-semibold cursor-pointer"
+                    onClick={() => onCopyText(pairPin, 'Pairing PIN')}
+                    className="haptic-btn min-h-[38px] rounded-xl bg-[#5DF2A4] hover:bg-[#7FF6B8] text-[#05140C] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    Link
+                    <Copy className="w-3.5 h-3.5" />
+                    Copy PIN
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRefreshPin}
+                    className="haptic-btn min-h-[38px] rounded-xl bg-[#151A1E] hover:bg-[#1D242A] border border-[#DAE8E2]/[0.12] text-zinc-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    New PIN
                   </button>
                 </div>
               </div>
 
-              {/* Receiver Column */}
-              <div className="rounded-2xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-4 space-y-3">
-                <p className="text-xs font-semibold text-[#38BDF8]">2. Receiver — Scan Offer QR</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSdpError(null);
-                    setScanTarget('offer');
-                    setMode('scan');
+              {/* Enter Partner's PIN */}
+              <div className="rounded-2xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-4 flex flex-col justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold text-[#38BDF8]">Enter Partner’s PIN</p>
+                  <p className="text-[11px] text-zinc-500 mt-0.5">
+                    Type the 6-digit PIN shown on the other device
+                  </p>
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const digits = pinInput.replace(/\D/g, '');
+                    if (digits.length !== 6) {
+                      setPinError('Enter all 6 digits.');
+                      return;
+                    }
+                    setPinError(null);
+                    setPinInput('');
+                    onPinEntered(digits);
                   }}
-                  className="haptic-btn w-full min-h-[40px] rounded-xl bg-[#38BDF8]/[0.16] hover:bg-[#38BDF8]/[0.24] border border-[#38BDF8]/40 text-[#BAE6FD] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="space-y-2.5"
                 >
-                  <Camera className="w-3.5 h-3.5" />
-                  Scan Sender’s Offer QR
-                </button>
-
-                {manualAnswerCode && (
-                  <div className="space-y-2.5">
-                    <SignalQRCanvas value={manualAnswerCode} label="Offline WebRTC answer QR code" />
-                    <button
-                      type="button"
-                      onClick={() => onCopyText(manualAnswerCode, 'Answer code')}
-                      className="w-full text-[11px] font-medium text-[#38BDF8] hover:underline flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" />
-                      Copy answer text fallback
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex gap-1.5">
                   <input
                     type="text"
-                    value={incomingOfferInput}
-                    onChange={(e) => setIncomingOfferInput(e.target.value)}
-                    placeholder="Or paste offer code…"
-                    className="flex-1 h-9 px-3 rounded-lg bg-[#06080A] border border-[#DAE8E2]/[0.10] text-xs font-mono text-zinc-200 placeholder:font-sans placeholder:text-zinc-500"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={7}
+                    value={pinInput}
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                      setPinInput(digits);
+                      setPinError(null);
+                    }}
+                    placeholder="000000"
+                    aria-label="Enter 6-digit pairing PIN"
+                    className="w-full h-14 px-4 rounded-xl bg-[#06080A] border border-[#DAE8E2]/[0.14] focus:border-[#38BDF8] focus:outline-none text-center font-mono text-3xl font-bold tracking-[0.24em] text-[#ECF3F0] placeholder:text-zinc-700"
                   />
+                  {pinError && <p className="text-[11px] text-rose-400 text-center">{pinError}</p>}
                   <button
-                    type="button"
-                    disabled={!incomingOfferInput.trim() || isGeneratingSignal}
-                    onClick={handleAcceptOffer}
-                    className="haptic-btn h-9 px-3 rounded-lg bg-[#192026] disabled:opacity-40 border border-[#DAE8E2]/[0.12] text-zinc-100 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                    type="submit"
+                    disabled={pinInput.replace(/\D/g, '').length !== 6}
+                    className="haptic-btn w-full min-h-[40px] rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-40 text-[#03131E] text-xs font-bold cursor-pointer"
                   >
-                    Answer
+                    Connect with PIN
                   </button>
-                </div>
+                </form>
               </div>
             </div>
-            {sdpError && <p className="text-xs text-rose-400">{sdpError}</p>}
+
+            {/* Optional text-only fallback when there is zero server & zero internet */}
+            <div className="pt-2 border-t border-[#DAE8E2]/[0.06]">
+              <button
+                type="button"
+                onClick={() => setShowRawCodes((v) => !v)}
+                className="text-[11px] font-medium text-zinc-400 hover:text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                {showRawCodes ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                No internet / no server? Use text offer & answer code
+              </button>
+
+              {showRawCodes && (
+                <div className="mt-3 space-y-3">
+                  {sdpNotice && (
+                    <p className="text-xs text-[#5DF2A4] bg-[#5DF2A4]/[0.09] border border-[#5DF2A4]/25 rounded-xl px-3 py-2">
+                      {isGeneratingSignal ? 'Generating answer code…' : sdpNotice}
+                    </p>
+                  )}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="rounded-xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-3.5 space-y-2.5">
+                      <p className="text-[11px] font-semibold text-[#5DF2A4]">Sender — Create Offer Code</p>
+                      <button
+                        type="button"
+                        disabled={isGeneratingSignal}
+                        onClick={() => {
+                          setSdpError(null);
+                          setSdpNotice(null);
+                          onGenerateOffer().catch((err) =>
+                            setSdpError(err instanceof Error ? err.message : 'Offer generation failed.')
+                          );
+                        }}
+                        className="haptic-btn w-full min-h-[36px] rounded-lg bg-[#5DF2A4] text-[#05140C] text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {isGeneratingSignal ? 'Creating…' : manualOfferCode ? 'Regenerate Offer Code' : 'Create Offer Code'}
+                      </button>
+                      {manualOfferCode && (
+                        <button
+                          type="button"
+                          onClick={() => onCopyText(manualOfferCode, 'Offer code')}
+                          className="w-full min-h-[34px] rounded-lg bg-[#151A1E] border border-[#DAE8E2]/[0.12] text-[#5DF2A4] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          Copy Offer Code
+                        </button>
+                      )}
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={incomingAnswerInput}
+                          onChange={(e) => setIncomingAnswerInput(e.target.value)}
+                          placeholder="Paste answer code…"
+                          className="flex-1 h-9 px-2.5 rounded-lg bg-[#06080A] border border-[#DAE8E2]/[0.10] text-xs font-mono text-zinc-200 placeholder:font-sans placeholder:text-zinc-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={!incomingAnswerInput.trim() || !manualOfferCode}
+                          onClick={handleAcceptAnswer}
+                          className="haptic-btn h-9 px-3 rounded-lg bg-[#192026] disabled:opacity-40 border border-[#DAE8E2]/[0.12] text-zinc-100 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Link
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-[#0E1114] border border-[#DAE8E2]/[0.08] p-3.5 space-y-2.5">
+                      <p className="text-[11px] font-semibold text-[#38BDF8]">Receiver — Paste Offer Code</p>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={incomingOfferInput}
+                          onChange={(e) => setIncomingOfferInput(e.target.value)}
+                          placeholder="Paste offer code…"
+                          className="flex-1 h-9 px-2.5 rounded-lg bg-[#06080A] border border-[#DAE8E2]/[0.10] text-xs font-mono text-zinc-200 placeholder:font-sans placeholder:text-zinc-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={!incomingOfferInput.trim() || isGeneratingSignal}
+                          onClick={handleAcceptOffer}
+                          className="haptic-btn h-9 px-3 rounded-lg bg-[#192026] disabled:opacity-40 border border-[#DAE8E2]/[0.12] text-zinc-100 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          Answer
+                        </button>
+                      </div>
+                      {manualAnswerCode && (
+                        <button
+                          type="button"
+                          onClick={() => onCopyText(manualAnswerCode, 'Answer code')}
+                          className="w-full min-h-[34px] rounded-lg bg-[#151A1E] border border-[#DAE8E2]/[0.12] text-[#38BDF8] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          Copy Answer Code
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {sdpError && <p className="text-xs text-rose-400">{sdpError}</p>}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
