@@ -89,8 +89,10 @@ function extractJoinToken(raw: string): string | null {
     const token = parsed.searchParams.get('join')?.trim() ?? '';
     if (TOKEN_REGEX.test(token)) return token;
   } catch {
-    // Ignore invalid URL strings
+    // Try regex extraction for bare/partial links like "example.com/?join=TOKEN"
   }
+  const match = trimmed.match(/[?&]join=([a-zA-Z0-9_-]{8,40})/);
+  if (match?.[1]) return match[1];
   return null;
 }
 
@@ -136,6 +138,8 @@ export function PairingPanel({
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [scanAttempt, setScanAttempt] = useState(0);
   const [linkCopied, setLinkCopied] = useState(false);
+  const [pasteLinkInput, setPasteLinkInput] = useState('');
+  const [pasteLinkError, setPasteLinkError] = useState<string | null>(null);
   const [showManualSDP, setShowManualSDP] = useState(defaultExpandManual);
   const [incomingOfferInput, setIncomingOfferInput] = useState('');
   const [incomingAnswerInput, setIncomingAnswerInput] = useState('');
@@ -164,7 +168,7 @@ export function PairingPanel({
 
   const shareUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}${window.location.pathname}?join=${pairToken}`
+      ? `${window.location.origin}/?join=${encodeURIComponent(pairToken)}`
       : `https://droiddrop.app/?join=${pairToken}`;
 
   const stopCamera = useCallback(() => {
@@ -599,6 +603,38 @@ export function PairingPanel({
               <RefreshCw className="w-3.5 h-3.5" />
               Refresh QR
             </button>
+          </div>
+
+          <div className="w-full max-w-sm mt-5 pt-4 border-t border-white/[0.08]">
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={pasteLinkInput}
+                onChange={(e) => {
+                  setPasteLinkInput(e.target.value);
+                  setPasteLinkError(null);
+                }}
+                placeholder="Paste share link or token from another phone…"
+                className="flex-1 h-9 px-3 rounded-lg bg-[#06080A] border border-[#DAE8E2]/[0.12] text-xs text-zinc-200 placeholder:text-zinc-500"
+              />
+              <button
+                type="button"
+                disabled={!pasteLinkInput.trim()}
+                onClick={() => {
+                  scanHandledRef.current = false;
+                  if (!handleDecodedPayload(pasteLinkInput)) {
+                    setPasteLinkError('Could not find a valid DroidDrop link or pairing code.');
+                  } else {
+                    setPasteLinkInput('');
+                    setPasteLinkError(null);
+                  }
+                }}
+                className="haptic-btn h-9 px-3.5 rounded-lg bg-[#192026] hover:bg-[#222B33] disabled:opacity-40 border border-[#DAE8E2]/[0.12] text-[#5DF2A4] text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                Connect
+              </button>
+            </div>
+            {pasteLinkError && <p className="text-[11px] text-rose-400 mt-1.5 text-left">{pasteLinkError}</p>}
           </div>
         </div>
       ) : (

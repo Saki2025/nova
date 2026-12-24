@@ -27,6 +27,8 @@ const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -853,14 +855,27 @@ export function useWebRTCPeer({
       sessionsRef.current.set(peerId, session);
 
       pc.onicecandidate = (e) => {
-        if (e.candidate && useWebSocket && wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(
+        if (!e.candidate || !useWebSocket) return;
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(
             JSON.stringify({
               type: 'rtc:ice',
               targetId: peerId,
               candidate: e.candidate.toJSON(),
             })
           );
+        } else if (selfIdRef.current) {
+          fetch('/api/signal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fromId: selfIdRef.current,
+              type: 'rtc:ice',
+              targetId: peerId,
+              candidate: e.candidate.toJSON(),
+            }),
+          }).catch(() => undefined);
         }
       };
 
@@ -881,12 +896,184 @@ export function useWebRTCPeer({
     [syncConnectedSnapshot]
   );
 
-  // Real WebSocket Signaling Connection
+  // Hybrid Real-Time Signaling: WebSocket /ws primary + automatic HTTPS /api/sync fallback
   useEffect(() => {
     let disposed = false;
     let reconnectTimer: number | undefined;
     let heartbeatTimer: number | undefined;
+    let wsFallbackTimer: number | undefined;
+    let httpPollTimer: number | undefined;
+    let httpSyncInFlight = false;
     let attempt = 0;
+
+    const sendSignalPayload = async (payload: Record<string, unknown>) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return;
+      }
+      if (!selfIdRef.current) return;
+      await fetch('/api/signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromId: selfIdRef.current, ...payload }),
+      }).catch(() => undefined);
+    };
+
+    const applyPresence = (rawList: RawServerPeer[]) => {
+      const prevKnown = knownPeerIdsRef.current;
+      const nextKnown = new Set<string>();
+      const mapped: PeerDevice[] = rawList.map((raw, idx) => {
+        nextKnown.add(raw.id);
+        const { angle, radius } = deterministicAngle(raw.id, idx);
+        const existingSession = sessionsRef.current.get(raw.id);
+        if (!prevKnown.has(raw.id)) {
+          triggerHaptic(10);
+          callbacksRef.current.onToast(
+            'Device nearby',
+            `${raw.name} appeared on your radar.`,
+            raw.scope === 'link' ? 'emerald' : 'cyan'
+          );
+        }
+        return {
+          id: raw.id,
+          name: raw.name,
+          model: raw.model,
+          osVersion: raw.osVersion,
+          networkType: raw.networkType,
+          scope: raw.scope,
+          matchedBy: raw.matchedBy,
+          distanceMeters: raw.distanceMeters,
+          latencyMs: existingSession?.latencyMs ?? 0,
+          orbitAngle: angle,
+          orbitRadius: radius,
+          connectionState: existingSession?.connected
+            ? 'connected'
+            : existingSession
+              ? 'connecting'
+              : 'discovered',
+          accentColor: raw.scope === 'link' ? 'emerald' : idx % 2 === 0 ? 'emerald' : 'cyan',
+        };
+      });
+      knownPeerIdsRef.current = nextKnown;
+      setPeers(mapped);
+    };
+
+    const handleSignalMessage = async (msg: Record<string, unknown>) => {
+      if (msg.type === 'welcome' && typeof msg.selfId === 'string') {
+        selfIdRef.current = msg.selfId;
+      } else if (msg.type === 'presence:sync' && Array.isArray(msg.peers)) {
+        applyPresence(msg.peers as RawServerPeer[]);
+      } else if (msg.type === 'rtc:offer' && typeof msg.fromId === 'string' && msg.sdp) {
+        const fromId = msg.fromId;
+        const fromName = typeof msg.fromName === 'string' ? msg.fromName : 'Nearby Device';
+        const session = createSession(fromId, fromName, true);
+        session.pc.ondatachannel = (e) => {
+          attachDataChannel(session, e.channel);
+        };
+        await session.pc.setRemoteDescription(msg.sdp as RTCSessionDescriptionInit);
+        for (const cand of session.pendingIce.splice(0)) {
+          await session.pc.addIceCandidate(cand).catch(() => undefined);
+        }
+        const answer = await session.pc.createAnswer();
+        await session.pc.setLocalDescription(answer);
+        await sendSignalPayload({ type: 'rtc:answer', targetId: fromId, sdp: answer });
+        syncConnectedSnapshot();
+      } else if (msg.type === 'rtc:answer' && typeof msg.fromId === 'string' && msg.sdp) {
+        const session = sessionsRef.current.get(msg.fromId);
+        if (session && session.pc.signalingState === 'have-local-offer') {
+          await session.pc.setRemoteDescription(msg.sdp as RTCSessionDescriptionInit);
+          for (const cand of session.pendingIce.splice(0)) {
+            await session.pc.addIceCandidate(cand).catch(() => undefined);
+          }
+        }
+      } else if (msg.type === 'rtc:ice' && typeof msg.fromId === 'string' && msg.candidate) {
+        const session = sessionsRef.current.get(msg.fromId);
+        const cand = msg.candidate as RTCIceCandidateInit;
+        if (session) {
+          if (session.pc.remoteDescription) {
+            await session.pc.addIceCandidate(cand).catch(() => undefined);
+          } else {
+            session.pendingIce.push(cand);
+          }
+        }
+      } else if (msg.type === 'signal:error' && typeof msg.error === 'string') {
+        callbacksRef.current.onToast('Connection issue', msg.error, 'amber');
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+        const session = sessionsRef.current.get(targetId);
+        if (session) {
+          const waiters = session.openWaiters.splice(0);
+          waiters.forEach((w) => w.reject(new Error(msg.error as string)));
+          sessionsRef.current.delete(targetId);
+          syncConnectedSnapshot();
+        }
+      }
+    };
+
+    const stopHttpPolling = () => {
+      if (httpPollTimer) {
+        window.clearInterval(httpPollTimer);
+        httpPollTimer = undefined;
+      }
+    };
+
+    const runHttpSync = async () => {
+      if (disposed || httpSyncInFlight) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setWsStatus('offline');
+        return;
+      }
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        stopHttpPolling();
+        return;
+      }
+      httpSyncInFlight = true;
+      try {
+        const id = identityRef.current;
+        const res = await fetch('/api/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            peerId: selfIdRef.current || undefined,
+            name: id.localName,
+            model: id.localModel,
+            osVersion: id.localOs,
+            networkType: id.localNetwork,
+            visibility: id.visibility,
+            pairToken: id.pairToken,
+            ...(locationRef.current ? { location: locationRef.current } : {}),
+          }),
+        });
+        if (!res.ok) throw new Error('HTTP sync failed');
+        const data = (await res.json()) as {
+          selfId?: string;
+          peers?: RawServerPeer[];
+          messages?: Array<Record<string, unknown>>;
+        };
+        if (disposed) return;
+        if (typeof data.selfId === 'string') selfIdRef.current = data.selfId;
+        setWsStatus('online');
+        if (Array.isArray(data.peers)) applyPresence(data.peers);
+        if (Array.isArray(data.messages)) {
+          for (const queued of data.messages) {
+            await handleSignalMessage(queued);
+          }
+        }
+      } catch {
+        const wsState: number | undefined = wsRef.current?.readyState;
+        if (!disposed && wsState !== WebSocket.OPEN) {
+          setWsStatus('offline');
+        }
+      } finally {
+        httpSyncInFlight = false;
+      }
+    };
+
+    const startHttpPolling = () => {
+      if (disposed || httpPollTimer) return;
+      runHttpSync();
+      httpPollTimer = window.setInterval(runHttpSync, 1500);
+    };
 
     const connectWs = () => {
       if (disposed) return;
@@ -894,12 +1081,28 @@ export function useWebRTCPeer({
         setWsStatus('offline');
         return;
       }
-      setWsStatus('connecting');
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      if (!httpPollTimer) setWsStatus('connecting');
+      if (wsFallbackTimer) window.clearTimeout(wsFallbackTimer);
+      // If WebSocket upgrade stalls or is blocked by a proxy, activate HTTPS polling immediately
+      wsFallbackTimer = window.setTimeout(() => {
+        if (!disposed && wsRef.current?.readyState !== WebSocket.OPEN) {
+          startHttpPolling();
+        }
+      }, 2200);
+
+      let ws: WebSocket;
+      try {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      } catch {
+        startHttpPolling();
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (wsFallbackTimer) window.clearTimeout(wsFallbackTimer);
+        stopHttpPolling();
         attempt = 0;
         setWsStatus('online');
         const id = identityRef.current;
@@ -915,6 +1118,7 @@ export function useWebRTCPeer({
             ...(locationRef.current ? { location: locationRef.current } : {}),
           })
         );
+        if (heartbeatTimer) window.clearInterval(heartbeatTimer);
         heartbeatTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'heartbeat' }));
@@ -929,112 +1133,28 @@ export function useWebRTCPeer({
         } catch {
           return;
         }
-
-        if (msg.type === 'welcome' && typeof msg.selfId === 'string') {
-          selfIdRef.current = msg.selfId;
-        } else if (msg.type === 'presence:sync' && Array.isArray(msg.peers)) {
-          const rawList = msg.peers as RawServerPeer[];
-          const prevKnown = knownPeerIdsRef.current;
-          const nextKnown = new Set<string>();
-          const mapped: PeerDevice[] = rawList.map((raw, idx) => {
-            nextKnown.add(raw.id);
-            const { angle, radius } = deterministicAngle(raw.id, idx);
-            const existingSession = sessionsRef.current.get(raw.id);
-            if (!prevKnown.has(raw.id)) {
-              triggerHaptic(10);
-              callbacksRef.current.onToast(
-                'Device nearby',
-                `${raw.name} appeared on your radar.`,
-                raw.scope === 'link' ? 'emerald' : 'cyan'
-              );
-            }
-            return {
-              id: raw.id,
-              name: raw.name,
-              model: raw.model,
-              osVersion: raw.osVersion,
-              networkType: raw.networkType,
-              scope: raw.scope,
-              matchedBy: raw.matchedBy,
-              distanceMeters: raw.distanceMeters,
-              latencyMs: existingSession?.latencyMs ?? 0,
-              orbitAngle: angle,
-              orbitRadius: radius,
-              connectionState: existingSession?.connected
-                ? 'connected'
-                : existingSession
-                  ? 'connecting'
-                  : 'discovered',
-              accentColor: raw.scope === 'link' ? 'emerald' : idx % 2 === 0 ? 'emerald' : 'cyan',
-            };
-          });
-          knownPeerIdsRef.current = nextKnown;
-          setPeers(mapped);
-        } else if (msg.type === 'rtc:offer' && typeof msg.fromId === 'string' && msg.sdp) {
-          const fromId = msg.fromId;
-          const fromName = typeof msg.fromName === 'string' ? msg.fromName : 'Nearby Device';
-          const session = createSession(fromId, fromName, true);
-          session.pc.ondatachannel = (e) => {
-            attachDataChannel(session, e.channel);
-          };
-          await session.pc.setRemoteDescription(msg.sdp as RTCSessionDescriptionInit);
-          for (const cand of session.pendingIce.splice(0)) {
-            await session.pc.addIceCandidate(cand).catch(() => undefined);
-          }
-          const answer = await session.pc.createAnswer();
-          await session.pc.setLocalDescription(answer);
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'rtc:answer', targetId: fromId, sdp: answer }));
-          }
-          syncConnectedSnapshot();
-        } else if (msg.type === 'rtc:answer' && typeof msg.fromId === 'string' && msg.sdp) {
-          const session = sessionsRef.current.get(msg.fromId);
-          if (session && session.pc.signalingState === 'have-local-offer') {
-            await session.pc.setRemoteDescription(msg.sdp as RTCSessionDescriptionInit);
-            for (const cand of session.pendingIce.splice(0)) {
-              await session.pc.addIceCandidate(cand).catch(() => undefined);
-            }
-          }
-        } else if (msg.type === 'rtc:ice' && typeof msg.fromId === 'string' && msg.candidate) {
-          const session = sessionsRef.current.get(msg.fromId);
-          const cand = msg.candidate as RTCIceCandidateInit;
-          if (session) {
-            if (session.pc.remoteDescription) {
-              await session.pc.addIceCandidate(cand).catch(() => undefined);
-            } else {
-              session.pendingIce.push(cand);
-            }
-          }
-        } else if (msg.type === 'signal:error' && typeof msg.error === 'string') {
-          callbacksRef.current.onToast('Connection issue', msg.error, 'amber');
-          const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
-          const session = sessionsRef.current.get(targetId);
-          if (session) {
-            const waiters = session.openWaiters.splice(0);
-            waiters.forEach((w) => w.reject(new Error(msg.error as string)));
-            sessionsRef.current.delete(targetId);
-            syncConnectedSnapshot();
-          }
-        }
+        await handleSignalMessage(msg);
       };
 
       ws.onclose = () => {
+        if (wsFallbackTimer) window.clearTimeout(wsFallbackTimer);
         if (heartbeatTimer) window.clearInterval(heartbeatTimer);
         if (disposed) return;
-        setWsStatus('offline');
-        const delay = Math.min(10_000, 1000 * Math.pow(1.6, attempt));
+        startHttpPolling();
+        const delay = Math.min(12_000, 1500 * Math.pow(1.6, attempt));
         attempt += 1;
         reconnectTimer = window.setTimeout(connectWs, delay);
       };
 
       ws.onerror = () => {
-        // onclose handles reconnect
+        // onclose handles HTTP fallback and WS retry
       };
     };
 
     const reconnectOrRegister = () => {
       if (disposed) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        stopHttpPolling();
         setWsStatus('offline');
         return;
       }
@@ -1056,6 +1176,7 @@ export function useWebRTCPeer({
         ws.send(JSON.stringify({ type: 'heartbeat' }));
         return;
       }
+      runHttpSync();
       attempt = 0;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (!ws || ws.readyState === WebSocket.CLOSED) {
@@ -1065,11 +1186,10 @@ export function useWebRTCPeer({
 
     reconnectNowRef.current = reconnectOrRegister;
 
-    const handleOnline = () => {
-      reconnectOrRegister();
-    };
+    const handleOnline = () => reconnectOrRegister();
     const handleOffline = () => {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      stopHttpPolling();
       setWsStatus('offline');
     };
     const handleVisibilityChange = () => {
@@ -1077,9 +1197,22 @@ export function useWebRTCPeer({
         reconnectOrRegister();
       }
     };
+    const handlePageHide = () => {
+      if (selfIdRef.current && wsRef.current?.readyState !== WebSocket.OPEN) {
+        try {
+          navigator.sendBeacon?.(
+            '/api/leave',
+            new Blob([JSON.stringify({ peerId: selfIdRef.current })], { type: 'application/json' })
+          );
+        } catch {
+          // Ignore beacon errors
+        }
+      }
+    };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handlePageHide);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     connectWs();
@@ -1087,9 +1220,13 @@ export function useWebRTCPeer({
     return () => {
       disposed = true;
       reconnectNowRef.current = null;
+      handlePageHide();
+      stopHttpPolling();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (wsFallbackTimer) window.clearTimeout(wsFallbackTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (heartbeatTimer) window.clearInterval(heartbeatTimer);
       wsRef.current?.close();
@@ -1122,7 +1259,8 @@ export function useWebRTCPeer({
       }
 
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const hasWs = ws && ws.readyState === WebSocket.OPEN;
+      if (!hasWs && !selfIdRef.current) {
         throw new Error('Signaling server is offline. Reconnecting…');
       }
 
@@ -1133,7 +1271,23 @@ export function useWebRTCPeer({
 
       const offer = await session.pc.createOffer();
       await session.pc.setLocalDescription(offer);
-      ws.send(JSON.stringify({ type: 'rtc:offer', targetId: peer.id, sdp: offer }));
+      if (hasWs) {
+        ws.send(JSON.stringify({ type: 'rtc:offer', targetId: peer.id, sdp: offer }));
+      } else {
+        const res = await fetch('/api/signal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fromId: selfIdRef.current,
+            type: 'rtc:offer',
+            targetId: peer.id,
+            sdp: offer,
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(`Could not signal ${peer.name}.`);
+        }
+      }
 
       await new Promise<void>((resolve, reject) => {
         const timeout = window.setTimeout(() => {

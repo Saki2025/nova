@@ -39,7 +39,9 @@ interface PeerMeta {
 }
 
 interface ClientRecord {
-  ws: WebSocket;
+  ws: WebSocket | null;
+  transport: 'ws' | 'http';
+  httpQueue: Array<Record<string, unknown>>;
   meta: PeerMeta;
   lastHeartbeat: number;
   msgCountWindow: number;
@@ -199,7 +201,7 @@ function canSeePeer(viewer: PeerMeta, target: PeerMeta): PeerMatch | null {
       const dist = haversineMeters(viewer.location, target.location);
       const allowedRadius = Math.max(
         NEARBY_RADIUS_METERS,
-        Math.min(5000, Math.max(viewer.location.accuracy, target.location.accuracy) * 1.25)
+        Math.min(10_000, Math.max(viewer.location.accuracy, target.location.accuracy) * 1.25)
       );
       if (dist <= allowedRadius) {
         return {
@@ -214,27 +216,44 @@ function canSeePeer(viewer: PeerMeta, target: PeerMeta): PeerMatch | null {
   return null;
 }
 
-function sendJson(ws: WebSocket, payload: unknown) {
-  if (ws.readyState === WebSocket.OPEN) {
+function sendJson(ws: WebSocket | null, payload: unknown) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
 }
 
+function deliverToPeer(record: ClientRecord, payload: Record<string, unknown>) {
+  if (record.ws && record.ws.readyState === WebSocket.OPEN) {
+    record.ws.send(JSON.stringify(payload));
+  } else {
+    record.httpQueue.push(payload);
+    if (record.httpQueue.length > 60) {
+      record.httpQueue.shift();
+    }
+  }
+}
+
+function getVisiblePeersFor(viewerMeta: PeerMeta) {
+  const visible: ReturnType<typeof publicPeerView>[] = [];
+  for (const [, targetRecord] of clients.entries()) {
+    const match = canSeePeer(viewerMeta, targetRecord.meta);
+    if (match) {
+      visible.push(publicPeerView(targetRecord.meta, match));
+    }
+    if (visible.length >= MAX_PEERS_PER_SCOPE) break;
+  }
+  return visible;
+}
+
 function broadcastPresence() {
   for (const [viewerId, viewerRecord] of clients.entries()) {
-    const visible: ReturnType<typeof publicPeerView>[] = [];
-    for (const [, targetRecord] of clients.entries()) {
-      const match = canSeePeer(viewerRecord.meta, targetRecord.meta);
-      if (match) {
-        visible.push(publicPeerView(targetRecord.meta, match));
-      }
-      if (visible.length >= MAX_PEERS_PER_SCOPE) break;
+    if (viewerRecord.ws && viewerRecord.ws.readyState === WebSocket.OPEN) {
+      sendJson(viewerRecord.ws, {
+        type: 'presence:sync',
+        selfId: viewerId,
+        peers: getVisiblePeersFor(viewerRecord.meta),
+      });
     }
-    sendJson(viewerRecord.ws, {
-      type: 'presence:sync',
-      selfId: viewerId,
-      peers: visible,
-    });
   }
 }
 
@@ -253,11 +272,138 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  app.use(express.json({ limit: '64kb' }));
+
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       activePeers: clients.size,
     });
+  });
+
+  // HTTPS signaling & presence fallback (shares the exact same peer registry as /ws)
+  app.post('/api/sync', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const requestedId = typeof body.peerId === 'string' && /^peer-[a-f0-9]{12}$/.test(body.peerId) ? body.peerId : '';
+    let record = requestedId ? clients.get(requestedId) : undefined;
+    let isNew = false;
+
+    if (!record) {
+      const peerId = `peer-${crypto.randomBytes(6).toString('hex')}`;
+      record = {
+        ws: null,
+        transport: 'http',
+        httpQueue: [],
+        meta: {
+          id: peerId,
+          name: 'Android Device',
+          model: 'Web Browser',
+          osVersion: 'Android',
+          networkType: 'WebRTC Direct',
+          visibility: 'nearby',
+          pairToken: null,
+          networkKey: deriveNetworkKey(req),
+          location: null,
+        },
+        lastHeartbeat: Date.now(),
+        msgCountWindow: 0,
+        windowStartedAt: Date.now(),
+      };
+      clients.set(peerId, record);
+      isNew = true;
+    }
+
+    const prevSig = JSON.stringify({
+      n: record.meta.name,
+      v: record.meta.visibility,
+      t: record.meta.pairToken,
+      l: record.meta.location ? [record.meta.location.lat, record.meta.location.lng] : null,
+    });
+
+    record.lastHeartbeat = Date.now();
+    record.meta.networkKey = deriveNetworkKey(req);
+    record.meta.name = sanitizeText(body.name, record.meta.name || 'Android Device', 28);
+    record.meta.model = sanitizeText(body.model, record.meta.model || 'Web Browser', 28);
+    record.meta.osVersion = sanitizeText(body.osVersion, record.meta.osVersion || 'Android', 24);
+    record.meta.networkType = sanitizeText(body.networkType, record.meta.networkType || 'WebRTC Direct', 20);
+    record.meta.visibility = sanitizeVisibility(body.visibility);
+    record.meta.pairToken = sanitizePairToken(body.pairToken);
+    if (body.location !== undefined) {
+      const nextLoc = sanitizeLocation(body.location);
+      if (nextLoc) record.meta.location = nextLoc;
+    }
+
+    const nextSig = JSON.stringify({
+      n: record.meta.name,
+      v: record.meta.visibility,
+      t: record.meta.pairToken,
+      l: record.meta.location ? [record.meta.location.lat, record.meta.location.lng] : null,
+    });
+
+    if (isNew || prevSig !== nextSig) {
+      broadcastPresence();
+    }
+
+    const messages = record.httpQueue.splice(0);
+    res.json({
+      selfId: record.meta.id,
+      peers: getVisiblePeersFor(record.meta),
+      messages,
+    });
+  });
+
+  app.post('/api/signal', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const fromId = typeof body.fromId === 'string' ? body.fromId : '';
+    const targetId = typeof body.targetId === 'string' ? body.targetId : '';
+    const msgType = body.type;
+    const sender = clients.get(fromId);
+    const target = clients.get(targetId);
+
+    if (!sender) {
+      res.status(404).json({ ok: false, error: 'Session expired. Reconnecting…' });
+      return;
+    }
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'Peer is no longer available.' });
+      return;
+    }
+    sender.lastHeartbeat = Date.now();
+
+    const scope = canSeePeer(sender.meta, target.meta);
+    const reverseScope = canSeePeer(target.meta, sender.meta);
+    if (!scope && !reverseScope) {
+      res.status(403).json({ ok: false, error: 'Peer is currently hidden.' });
+      return;
+    }
+
+    if (msgType === 'rtc:offer' && body.sdp && typeof body.sdp === 'object') {
+      deliverToPeer(target, { type: 'rtc:offer', fromId, fromName: sender.meta.name, sdp: body.sdp });
+      res.json({ ok: true });
+      return;
+    }
+    if (msgType === 'rtc:answer' && body.sdp && typeof body.sdp === 'object') {
+      deliverToPeer(target, { type: 'rtc:answer', fromId, fromName: sender.meta.name, sdp: body.sdp });
+      res.json({ ok: true });
+      return;
+    }
+    if (msgType === 'rtc:ice' && body.candidate && typeof body.candidate === 'object') {
+      deliverToPeer(target, { type: 'rtc:ice', fromId, candidate: body.candidate });
+      res.json({ ok: true });
+      return;
+    }
+    res.status(400).json({ ok: false, error: 'Unsupported signal message.' });
+  });
+
+  app.post('/api/leave', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const peerId = typeof body.peerId === 'string' ? body.peerId : '';
+    const rec = clients.get(peerId);
+    if (rec && rec.transport === 'http') {
+      clients.delete(peerId);
+      broadcastPresence();
+    }
+    res.json({ ok: true });
   });
 
   const server = http.createServer(app);
@@ -273,6 +419,8 @@ async function startServer() {
 
     const record: ClientRecord = {
       ws,
+      transport: 'ws',
+      httpQueue: [],
       meta: {
         id: peerId,
         name: 'Android Device',
@@ -361,21 +509,21 @@ async function startServer() {
         }
 
         if (msgType === 'rtc:offer' && parsed.sdp && typeof parsed.sdp === 'object') {
-          sendJson(target.ws, {
+          deliverToPeer(target, {
             type: 'rtc:offer',
             fromId: peerId,
             fromName: record.meta.name,
             sdp: parsed.sdp,
           });
         } else if (msgType === 'rtc:answer' && parsed.sdp && typeof parsed.sdp === 'object') {
-          sendJson(target.ws, {
+          deliverToPeer(target, {
             type: 'rtc:answer',
             fromId: peerId,
             fromName: record.meta.name,
             sdp: parsed.sdp,
           });
         } else if (msgType === 'rtc:ice' && parsed.candidate && typeof parsed.candidate === 'object') {
-          sendJson(target.ws, {
+          deliverToPeer(target, {
             type: 'rtc:ice',
             fromId: peerId,
             candidate: parsed.candidate,
@@ -396,21 +544,27 @@ async function startServer() {
   });
 
   const reapInterval = setInterval(() => {
-    const cutoff = Date.now() - 45_000;
+    const now = Date.now();
     let removed = false;
     for (const [id, rec] of clients.entries()) {
-      if (rec.ws.readyState !== WebSocket.OPEN || rec.lastHeartbeat < cutoff) {
-        try {
-          rec.ws.terminate();
-        } catch {
-          // Ignore terminate errors
+      const expired =
+        rec.transport === 'ws'
+          ? !rec.ws || rec.ws.readyState !== WebSocket.OPEN || rec.lastHeartbeat < now - 45_000
+          : rec.lastHeartbeat < now - 25_000;
+      if (expired) {
+        if (rec.ws) {
+          try {
+            rec.ws.terminate();
+          } catch {
+            // Ignore terminate errors
+          }
         }
         clients.delete(id);
         removed = true;
       }
     }
     if (removed) broadcastPresence();
-  }, 15_000);
+  }, 10_000);
 
   server.on('close', () => clearInterval(reapInterval));
 
